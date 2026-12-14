@@ -2,12 +2,14 @@
 
 import Image from "next/image";
 import Link from "next/link";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { FaMapMarked, FaPhone, FaTimes, FaBars, FaChevronDown } from "react-icons/fa";
 
 function NavBar() {
     const [isOpen, setIsOpen] = useState(false);
     const [isInmueblesOpen, setIsInmueblesOpen] = useState(false);
+    const [dropdownOpen, setDropdownOpen] = useState(false);
+    const dropdownRef = useRef<HTMLDivElement>(null);
 
     // Función auxiliar para cerrar todo al interactuar con los links del menú
     const handleLinkClick = () => {
@@ -74,58 +76,13 @@ function NavBar() {
                         Inicio
                     </Link>
 
-                    {/* MENÚ DESPLEGABLE DE INMUEBLES */}
-                    <li className="relative group w-full lg:w-auto text-center">
-                        <button 
-                            onClick={() => setIsInmueblesOpen(!isInmueblesOpen)}
-                            className="flex items-center justify-center gap-2 border border-transparent text-white !bg-[#002861] py-2 rounded-4xl px-5 lg:group-hover:!bg-white lg:group-hover:text-[#002861] lg:group-hover:border-[#002861] w-full lg:w-auto focus:outline-none transition-colors duration-300"
-                        >
-                            <span>Inmuebles</span>
-                            <FaChevronDown className={`h-[1.2rem] w-[1.2rem] transform transition-transform duration-300 ${isInmueblesOpen ? 'rotate-180' : ''} lg:group-hover:rotate-180`} />
-                        </button>
-
-                        {/* Versión Desktop (Hover con puente invisible pt-2 para evitar que desaparezca) */}
-                        <div className="hidden lg:group-hover:block lg:absolute lg:left-0 lg:top-full pt-2 z-10 w-48">
-                            <ul className="shadow-xl text-[1.5rem] rounded-2xl py-2 bg-white border border-gray-100 text-left">
-                                <Link href="#" onClick={handleLinkClick}>
-                                    <li className="hover:bg-[#002861] hover:text-[#ffffff] px-4 py-2 transition-colors">Casas</li>
-                                </Link>
-                                <Link href="#" onClick={handleLinkClick}>
-                                    <li className="hover:bg-[#002861] hover:text-[#ffffff] px-4 py-2 transition-colors">Apartamentos</li>
-                                </Link>
-                                <Link href="#" onClick={handleLinkClick}>
-                                    <li className="hover:bg-[#002861] hover:text-[#ffffff] px-4 py-2 transition-colors">Edificios</li>
-                                </Link>
-                                <Link href="#" onClick={handleLinkClick}>
-                                    <li className="hover:bg-[#002861] hover:text-[#ffffff] px-4 py-2 transition-colors">Solares</li>
-                                </Link>
-                                <Link href="#" onClick={handleLinkClick}>
-                                    <li className="hover:bg-[#002861] hover:text-[#ffffff] px-4 py-2 transition-colors">Fincas</li>
-                                </Link>
-                            </ul>
-                        </div>
-
-                        {/* Versión Móvil (Clic con el estado) */}
-                        {isInmueblesOpen && (
-                            <ul className="lg:hidden shadow-xl text-[1.5rem] rounded-2xl py-2 bg-white border border-gray-100 text-left mt-2 w-full">
-                                <Link href="#" onClick={handleLinkClick}>
-                                    <li className="hover:bg-[#002861] hover:text-[#ffffff] px-4 py-2 transition-colors">Casas</li>
-                                </Link>
-                                <Link href="#" onClick={handleLinkClick}>
-                                    <li className="hover:bg-[#002861] hover:text-[#ffffff] px-4 py-2 transition-colors">Apartamentos</li>
-                                </Link>
-                                <Link href="#" onClick={handleLinkClick}>
-                                    <li className="hover:bg-[#002861] hover:text-[#ffffff] px-4 py-2 transition-colors">Edificios</li>
-                                </Link>
-                                <Link href="#" onClick={handleLinkClick}>
-                                    <li className="hover:bg-[#002861] hover:text-[#ffffff] px-4 py-2 transition-colors">Solares</li>
-                                </Link>
-                                <Link href="#" onClick={handleLinkClick}>
-                                    <li className="hover:bg-[#002861] hover:text-[#ffffff] px-4 py-2 transition-colors">Fincas</li>
-                                </Link>
-                            </ul>
-                        )}
-                    </li>
+                    <Link 
+                        href="/inmuebles" 
+                        onClick={handleLinkClick}
+                        className="text-white !bg-[#002861] rounded-4xl px-5 py-2 border border-transparent hover:!bg-white hover:text-[#002861] hover:border-[#002861] w-full lg:w-auto text-center"
+                    >
+                        Inmueble
+                    </Link>
 
                     <Link href="/portafolio" onClick={handleLinkClick} className="flex items-center justify-center gap-3 border border-transparent text-white !bg-[#002861] py-2 rounded-4xl px-4 hover:!bg-white hover:text-[#002861] hover:border-[#002861] w-full lg:w-auto">Portafolio</Link>
 
@@ -134,6 +91,61 @@ function NavBar() {
                     <Link href="/contacto" onClick={handleLinkClick} className="flex items-center justify-center gap-3 border border-transparent text-white !bg-[#002861] py-2 rounded-4xl px-4 hover:!bg-white hover:text-[#002861] hover:border-[#002861] w-full lg:w-auto">Contactanos</Link>
 
                     <Link href="/videos" onClick={handleLinkClick} className="flex items-center justify-center gap-3 border border-transparent text-white !bg-[#002861] py-2 rounded-4xl px-4 hover:!bg-white hover:text-[#002861] hover:border-[#002861] w-full lg:w-auto">Publicaciones</Link>
+
+                    {/*<Link href="https://www.supercasas.com/Propiedades/elarquitectura/?PagingPageSkip=0" target="_blank" onClick={handleLinkClick} className="flex items-center justify-center gap-3 border border-transparent text-white !bg-[#002861] py-2 rounded-4xl px-4 hover:!bg-white hover:text-[#002861] hover:border-[#002861] w-full lg:w-auto">Lopez Super Casas</Link>*/}
+
+                    <div ref={dropdownRef} className="relative w-full lg:w-auto">
+                        <button
+                            type="button"
+                            onClick={() => setDropdownOpen((prev) => !prev)}
+                            className="flex items-center justify-center gap-3 border border-transparent text-white !bg-[#002861] py-2 rounded-4xl px-4 hover:!bg-white hover:text-[#002861] hover:border-[#002861] w-full lg:w-auto cursor-pointer"
+                        >
+                            <span>Lopez Super Casas</span>
+                            <svg
+                            className={`w-4 h-4 transition-transform duration-200 ${
+                                dropdownOpen ? "rotate-180" : ""
+                            }`}
+                            fill="none"
+                            stroke="currentColor"
+                            viewBox="0 0 24 24"
+                            >
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
+                            </svg>
+                        </button>
+
+                        {dropdownOpen && (
+                            <div className="mt-2 lg:absolute lg:right-0 w-full lg:w-80 bg-white rounded-2xl shadow-lg border border-[#002861]/20 overflow-hidden z-50 flex flex-col">
+                            
+
+                            <Link
+                                href="https://www.supercasas.com/Propiedades/elarquitectura/?PagingPageSkip=0"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={() => {
+                                setDropdownOpen(false);
+                                handleLinkClick();
+                                }}
+                                className="px-4 py-3
+                                 text-[#002861] hover:bg-[#002861] hover:text-whit transition-colors border-t border-gray-100 text-center lg:text-left"
+                            >
+                                Lopez Supercasas
+                            </Link>
+
+                            <Link
+                                href="https://www.supercasas.com"
+                                target="_blank"
+                                rel="noopener noreferrer"
+                                onClick={() => {
+                                setDropdownOpen(false);
+                                handleLinkClick();
+                                }}
+                                className="px-4 py-3 text-[#002861] hover:bg-[#002861] hover:text-whit transition-colors text-center lg:text-left"
+                            >
+                                Super Casas
+                            </Link>
+                            </div>
+                        )}
+                        </div>
                 </ul>
             </nav>
 

@@ -25,7 +25,7 @@ export default function LoginPage() {
       const data = await res.json();
 
       if (res.ok && data.success) {
-        router.push('/admin');
+        router.push('/admin@2026');
         router.refresh();
       } else {
         setError(data.message || 'Credenciales incorrectas');

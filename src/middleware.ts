@@ -5,7 +5,7 @@ export function middleware(request: NextRequest) {
   const { pathname } = request.nextUrl;
 
   // Si intenta entrar a cualquier ruta que empiece por /admin
-  if (pathname.startsWith('/admin')) {
+  if (pathname.startsWith('/admin@2026')) {
     // Buscamos la cookie de sesión
     const sessionCookie = request.cookies.get('admin_session');
 
@@ -20,5 +20,5 @@ export function middleware(request: NextRequest) {
 
 // Configuración global para que se aplique a toda la aplicación
 export const config = {
-  matcher: '/admin/:path*',
+  matcher: '/admin@2026/:path*',
 };
