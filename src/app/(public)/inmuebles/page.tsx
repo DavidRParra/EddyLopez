@@ -2,7 +2,7 @@
 
 import React, { useMemo, useState } from "react";
 import Link from "next/link";
-import { PROPIEDADES_MOCK, formatearPrecio } from "../../data/propiedades-mock";
+import { PROPIEDADES_MOCK, formatearPrecio } from "../../../data/propiedades-mock";
 
 export default function PropiedadesPage() {
   const [busquedaNombre, setBusquedaNombre] = useState("");

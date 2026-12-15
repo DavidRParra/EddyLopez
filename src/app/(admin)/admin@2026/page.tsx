@@ -3,7 +3,7 @@
 import { useState, useEffect } from "react";
 import Link from "next/link";
 import { FaVideo, FaTrash, FaEdit, FaUpload, FaDatabase, FaExclamationTriangle, FaEye } from "react-icons/fa";
-import AdminImagesSection from '../../components/AdminImagesSection';
+import AdminImagesSection from '../../../components/AdminImagesSection';
 
 interface Video {
   id: number;
