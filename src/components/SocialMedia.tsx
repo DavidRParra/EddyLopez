@@ -24,8 +24,8 @@ export default function SocialMedia() {
     }, [isOpen]);
 
     return (
-        <div ref={containerRef} className="fixed z-50 bottom-15 right-0">
-            
+<div ref={containerRef} className="fixed z-50 bottom-15 right-0 md:bottom-24 md:right-5">
+                
             {/* VERSIÓN MÓVIL (Menú Desplegable Lateral) */}
             <div className="flex md:hidden items-center">
                 
