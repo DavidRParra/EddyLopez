@@ -386,7 +386,7 @@ function ContactoPage() {
       {/* MODAL */}
 
       <ModalImage isOpen={isModalOpen} onClose={closeModal}>
-        <div className="w-[90vw] sm:w-[500px] max-w-[95vw] flex flex-col justify-center items-center bg-white rounded-2xl p-6 sm:p-8 md:p-10 gap-6 shadow-2xl">
+        <div className="w-[90vw] sm:w-[500px] max-w-[95vw] rounded-2xl p-6 sm:p-8 md:p-10 gap-6 shadow-2xl flex flex-col justify-center items-center bg-white">
 
           <p className="text-center text-base sm:text-lg md:text-xl font-bold leading-relaxed whitespace-pre-line text-gray-800">
             {modalMessage}
