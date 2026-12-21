@@ -4,6 +4,8 @@ import { useState, useEffect } from "react";
 import Link from "next/link";
 import { FaVideo, FaTrash, FaEdit, FaUpload, FaDatabase, FaExclamationTriangle, FaEye } from "react-icons/fa";
 import AdminImagesSection from '../../../components/AdminImagesSection';
+import AdminPropertiesSection from "@/components/AdminPropertiesSection";
+import AdminCatalogsSection from "@/components/AdminCatalogsSection";
 
 interface Video {
   id: number;
@@ -467,6 +469,14 @@ export default function AdminVideosPage() {
         </p>
 
         <AdminImagesSection/>
+
+        <p className="text-4xl my-6 text-center">
+          Panel de Inmuebles
+        </p>
+
+<         AdminPropertiesSection />
+
+          <AdminCatalogsSection />
 
       </div>
     </div>
