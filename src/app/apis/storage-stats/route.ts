@@ -1,50 +1,50 @@
 import { NextResponse } from "next/server";
-import { stat, readdir } from "fs/promises";
-import path from "path";
+import type { NextRequest } from "next/server";
+import { verificarSesion, SESSION_COOKIE } from "@/app/lib/auth";
+import { obtenerEstadisticasAlmacenamiento } from "@/app/lib/storage";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const ROOT_DIR = "/var/www/EddyLopez";
+export async function GET(request: NextRequest) {
+  const token = request.cookies.get(SESSION_COOKIE)?.value;
+  const sesion = await verificarSesion(token);
 
-// Función recursiva para calcular el peso total de una carpeta en el VPS
-async function getDirectorySize(directory: string): Promise<number> {
-  let totalSize = 0;
-  try {
-    const entries = await readdir(directory, { withFileTypes: true });
-    for (const entry of entries) {
-      const fullPath = path.join(directory, entry.name);
-      if (entry.isDirectory()) {
-        totalSize += await getDirectorySize(fullPath);
-      } else if (entry.isFile()) {
-        const fileStat = await stat(fullPath);
-        totalSize += fileStat.size;
-      }
-    }
-  } catch (error) {
-    // Si la carpeta aún no existe o no hay permisos, retorna 0
-    console.error("No se pudo leer la ruta:", directory);
+  if (!sesion) {
+    return NextResponse.json(
+      {
+        success: false,
+        error: "Sesión inválida o expirada.",
+        message: "Inicia sesión nuevamente.",
+      },
+      { status: 401 }
+    );
   }
-  return totalSize;
-}
 
-export async function GET() {
   try {
-    const totalBytes = await getDirectorySize(ROOT_DIR);
-    const usedGB = (totalBytes / (1024 ** 3)).toFixed(3);
-    const maxBytes = 5 * 1024 * 1024 * 1024; // 5 GB
+    const estadisticas = await obtenerEstadisticasAlmacenamiento();
 
-    return NextResponse.json({
-      success: true,
-      usedStorageBytes: totalBytes,
-      usedStorageGB: usedGB,
-      maxStorageGB: 5,
-      isFull: totalBytes >= maxBytes,
-    });
+    return NextResponse.json(
+      {
+        success: true,
+        ...estadisticas,
+      },
+      {
+        headers: {
+          "Cache-Control": "private, no-store",
+        },
+      }
+    );
+
   } catch (error) {
     console.error("Error al calcular el almacenamiento:", error);
+
     return NextResponse.json(
-      { success: false, error: "Error al calcular el almacenamiento." },
+      {
+        success: false,
+        error: "Error al calcular el almacenamiento.",
+        message: "No se pudo consultar el almacenamiento.",
+      },
       { status: 500 }
     );
   }

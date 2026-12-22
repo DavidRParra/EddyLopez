@@ -1,19 +1,46 @@
 import { NextResponse } from "next/server";
+import type { NextRequest } from "next/server";
 import dbInmuebles from "@/app/lib/db-inmuebles";
 import type { RowDataPacket } from "mysql2";
+
+import {
+  verificarSesion,
+  SESSION_COOKIE,
+} from "@/app/lib/auth";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-export async function GET() {
-  if (process.env.NODE_ENV !== "development") {
+// ======================================================
+// GET: CONSULTAR PROPIEDADES ADMINISTRATIVAS
+// ======================================================
+
+export async function GET(request: NextRequest) {
+
+  // OBTENER TOKEN DE LA COOKIE
+
+  const token = request.cookies.get(SESSION_COOKIE)?.value;
+
+  // VERIFICAR SESIÓN ADMINISTRATIVA
+
+  const sesion = await verificarSesion(token);
+
+  // BLOQUEAR ACCESO SIN AUTENTICACIÓN
+
+  if (!sesion) {
     return NextResponse.json(
-      { success: false, message: "Operación no habilitada." },
-      { status: 403 }
+      {
+        success: false,
+        message: "Sesión inválida o expirada. Inicia sesión nuevamente.",
+      },
+      { status: 401 }
     );
   }
 
   try {
+
+    // CONSULTAR PROPIEDADES
+
     const [rows] = await dbInmuebles.execute<RowDataPacket[]>(
       `SELECT p.*,
         (
@@ -32,6 +59,8 @@ export async function GET() {
       ORDER BY p.creado_en DESC`
     );
 
+    // CONVERTIR DATOS
+
     const propiedades = rows.map((propiedad) => ({
       ...propiedad,
       precio: Number(propiedad.precio),
@@ -41,12 +70,22 @@ export async function GET() {
       total_imagenes: Number(propiedad.total_imagenes),
     }));
 
-    return NextResponse.json({
-      success: true,
-      propiedades,
-    });
+    // RESPUESTA EXITOSA
+
+    return NextResponse.json(
+      {
+        success: true,
+        propiedades,
+      },
+      {
+        headers: {
+          "Cache-Control": "private, no-store",
+        },
+      }
+    );
 
   } catch (error) {
+
     console.error("Error al consultar propiedades:", error);
 
     return NextResponse.json(

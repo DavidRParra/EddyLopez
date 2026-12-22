@@ -1,8 +1,12 @@
 import { NextResponse } from "next/server";
+import type { NextRequest } from "next/server";
 import dbInmuebles from "@/app/lib/db-inmuebles";
 import type { RowDataPacket, ResultSetHeader } from "mysql2";
+import { verificarSesion, SESSION_COOKIE } from "@/app/lib/auth";
 
+// ======================================================
 // TIPOS DE CATÁLOGOS PERMITIDOS
+// ======================================================
 
 type Catalogo = "ubicaciones" | "tipos_propiedad";
 
@@ -13,7 +17,9 @@ interface OpcionCatalogo extends RowDataPacket {
   creado_en: Date;
 }
 
+// ======================================================
 // CONFIGURACIÓN DE CADA CATÁLOGO
+// ======================================================
 
 const configuraciones = {
   ubicaciones: {
@@ -28,7 +34,9 @@ const configuraciones = {
   },
 } as const;
 
+// ======================================================
 // NORMALIZAR NOMBRE
+// ======================================================
 
 function normalizarNombre(nombre: unknown): string {
   if (typeof nombre !== "string") {
@@ -38,7 +46,9 @@ function normalizarNombre(nombre: unknown): string {
   return nombre.trim().replace(/\s+/g, " ");
 }
 
+// ======================================================
 // VALIDAR ID
+// ======================================================
 
 function idValido(id: unknown): id is number {
   return (
@@ -48,13 +58,33 @@ function idValido(id: unknown): id is number {
   );
 }
 
-// CONTROL TEMPORAL DE SEGURIDAD
+// ======================================================
+// VALIDAR SESIÓN ADMINISTRATIVA
+// ======================================================
 
-function operacionBloqueada() {
-  return process.env.NODE_ENV !== "development";
+async function validarAdministrador(request: NextRequest) {
+  const token = request.cookies.get(SESSION_COOKIE)?.value;
+
+  return verificarSesion(token);
 }
 
+// ======================================================
+// RESPUESTA NO AUTORIZADA
+// ======================================================
+
+function respuestaNoAutorizada() {
+  return NextResponse.json(
+    {
+      success: false,
+      message: "Sesión inválida o expirada. Inicia sesión nuevamente.",
+    },
+    { status: 401 }
+  );
+}
+
+// ======================================================
 // MANEJAR ERRORES
+// ======================================================
 
 function manejarError(error: unknown) {
   console.error("Error en catálogo:", error);
@@ -96,7 +126,7 @@ export function crearCatalogo(catalogo: Catalogo) {
   // GET: CONSULTAR OPCIONES
   // ====================================================
 
-  async function GET(request: Request) {
+  async function GET(request: NextRequest) {
 
     try {
 
@@ -105,15 +135,18 @@ export function crearCatalogo(catalogo: Catalogo) {
       const incluirInactivos =
         searchParams.get("todos") === "true";
 
-      if (incluirInactivos && operacionBloqueada()) {
-        return NextResponse.json(
-          {
-            success: false,
-            message: "Operación no habilitada.",
-          },
-          { status: 403 }
-        );
+      // REQUERIR SESIÓN PARA CONSULTAR OPCIONES INACTIVAS
+
+      if (incluirInactivos) {
+
+        const sesion = await validarAdministrador(request);
+
+        if (!sesion) {
+          return respuestaNoAutorizada();
+        }
       }
+
+      // CONSULTAR CATÁLOGO
 
       const [rows] =
         await dbInmuebles.execute<OpcionCatalogo[]>(
@@ -130,10 +163,17 @@ export function crearCatalogo(catalogo: Catalogo) {
         creado_en: opcion.creado_en,
       }));
 
-      return NextResponse.json({
-        success: true,
-        [catalogo]: opciones,
-      });
+      return NextResponse.json(
+        {
+          success: true,
+          [catalogo]: opciones,
+        },
+        {
+          headers: {
+            "Cache-Control": "private, no-store",
+          },
+        }
+      );
 
     } catch (error) {
 
@@ -146,16 +186,14 @@ export function crearCatalogo(catalogo: Catalogo) {
   // POST: REGISTRAR NUEVA OPCIÓN
   // ====================================================
 
-  async function POST(request: Request) {
+  async function POST(request: NextRequest) {
 
-    if (operacionBloqueada()) {
-      return NextResponse.json(
-        {
-          success: false,
-          message: "Operación no habilitada.",
-        },
-        { status: 403 }
-      );
+    // VERIFICAR SESIÓN
+
+    const sesion = await validarAdministrador(request);
+
+    if (!sesion) {
+      return respuestaNoAutorizada();
     }
 
     try {
@@ -163,6 +201,8 @@ export function crearCatalogo(catalogo: Catalogo) {
       const body = await request.json().catch(() => null);
 
       const nombre = normalizarNombre(body?.nombre);
+
+      // VALIDAR NOMBRE
 
       if (!nombre || nombre.length > 100) {
         return NextResponse.json(
@@ -173,6 +213,8 @@ export function crearCatalogo(catalogo: Catalogo) {
           { status: 400 }
         );
       }
+
+      // REGISTRAR OPCIÓN
 
       const [result] =
         await dbInmuebles.execute<ResultSetHeader>(
@@ -203,16 +245,14 @@ export function crearCatalogo(catalogo: Catalogo) {
   // PUT: EDITAR NOMBRE
   // ====================================================
 
-  async function PUT(request: Request) {
+  async function PUT(request: NextRequest) {
 
-    if (operacionBloqueada()) {
-      return NextResponse.json(
-        {
-          success: false,
-          message: "Operación no habilitada.",
-        },
-        { status: 403 }
-      );
+    // VERIFICAR SESIÓN
+
+    const sesion = await validarAdministrador(request);
+
+    if (!sesion) {
+      return respuestaNoAutorizada();
     }
 
     try {
@@ -221,6 +261,8 @@ export function crearCatalogo(catalogo: Catalogo) {
 
       const id = body?.id;
       const nombre = normalizarNombre(body?.nombre);
+
+      // VALIDAR ID
 
       if (!idValido(id)) {
         return NextResponse.json(
@@ -231,6 +273,8 @@ export function crearCatalogo(catalogo: Catalogo) {
           { status: 400 }
         );
       }
+
+      // VALIDAR NOMBRE
 
       if (!nombre || nombre.length > 100) {
         return NextResponse.json(
@@ -248,7 +292,7 @@ export function crearCatalogo(catalogo: Catalogo) {
 
         await connection.beginTransaction();
 
-        // CONSULTAR OPCIÓN EXISTENTE
+        // CONSULTAR Y BLOQUEAR OPCIÓN EXISTENTE
 
         const [opciones] =
           await connection.execute<OpcionCatalogo[]>(
@@ -328,16 +372,14 @@ export function crearCatalogo(catalogo: Catalogo) {
   // PATCH: ACTIVAR O DESACTIVAR OPCIÓN
   // ====================================================
 
-  async function PATCH(request: Request) {
+  async function PATCH(request: NextRequest) {
 
-    if (operacionBloqueada()) {
-      return NextResponse.json(
-        {
-          success: false,
-          message: "Operación no habilitada.",
-        },
-        { status: 403 }
-      );
+    // VERIFICAR SESIÓN
+
+    const sesion = await validarAdministrador(request);
+
+    if (!sesion) {
+      return respuestaNoAutorizada();
     }
 
     try {
@@ -346,6 +388,8 @@ export function crearCatalogo(catalogo: Catalogo) {
 
       const id = body?.id;
       const activo = body?.activo;
+
+      // VALIDAR DATOS
 
       if (!idValido(id) || typeof activo !== "boolean") {
         return NextResponse.json(
@@ -357,6 +401,8 @@ export function crearCatalogo(catalogo: Catalogo) {
         );
       }
 
+      // ACTUALIZAR ESTADO
+
       const [result] =
         await dbInmuebles.execute<ResultSetHeader>(
           `UPDATE ${tabla}
@@ -364,6 +410,8 @@ export function crearCatalogo(catalogo: Catalogo) {
            WHERE id = ?`,
           [activo ? 1 : 0, id]
         );
+
+      // COMPROBAR EXISTENCIA
 
       if (result.affectedRows === 0) {
 

@@ -1,11 +1,59 @@
-import { NextResponse } from 'next/server';
-import mysql from 'mysql2/promise';
+import { NextResponse } from "next/server";
+import mysql from "mysql2/promise";
+import type { RowDataPacket } from "mysql2";
+
+import {
+  crearSesion,
+  SESSION_COOKIE,
+  obtenerConfiguracionCookie,
+} from "@/app/lib/auth";
+
+export const runtime = "nodejs";
+
+// ======================================================
+// TIPADO DEL ADMINISTRADOR
+// ======================================================
+
+interface Administrador extends RowDataPacket {
+  username: string;
+}
+
+// ======================================================
+// POST: INICIAR SESIÓN
+// ======================================================
 
 export async function POST(request: Request) {
-  try {
-    const { username, password } = await request.json();
 
-    const connection = await mysql.createConnection({
+  let connection: mysql.Connection | null = null;
+
+  try {
+
+    // OBTENER CREDENCIALES
+
+    const body = await request.json().catch(() => null);
+
+    if (
+      !body ||
+      typeof body.username !== "string" ||
+      typeof body.password !== "string" ||
+      !body.username.trim() ||
+      !body.password.trim()
+    ) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: "Introduce el usuario y la contraseña.",
+        },
+        { status: 400 }
+      );
+    }
+
+    const username = body.username.trim();
+    const password = body.password;
+
+    // CONECTAR A MYSQL
+
+    connection = await mysql.createConnection({
       host: process.env.DB_SERVER,
       user: process.env.DB_USER_LOGIN,
       password: process.env.DB_PASSWORD_LOGIN,
@@ -13,38 +61,72 @@ export async function POST(request: Request) {
       port: Number(process.env.DB_PORT) || 3306,
     });
 
-    const [rows]: any = await connection.execute(
-      'SELECT * FROM admins WHERE username = ? AND password = ?',
+    // CONSULTAR ADMINISTRADOR
+
+    const [rows] = await connection.execute<Administrador[]>(
+      `SELECT username
+       FROM admins
+       WHERE username = ? AND password = ?
+       LIMIT 1`,
       [username, password]
     );
 
-    await connection.end();
+    // VALIDAR CREDENCIALES
 
-    if (rows.length > 0) {
-      const response = NextResponse.json({ success: true, message: 'Autenticado correctamente' });
-
-      // Establecer cookie estricta de sesión (sin maxAge)
-      response.cookies.set({
-        name: 'admin_session',
-        value: 'active_session_token',
-        httpOnly: true,
-        secure: process.env.NODE_ENV === 'production',
-        path: '/',
-        // Nota: Al eliminar 'maxAge', la cookie se borra al cerrar el navegador o la pestaña.
-      });
-
-      return response;
+    if (rows.length === 0) {
+      return NextResponse.json(
+        {
+          success: false,
+          message: "Usuario o contraseña incorrectos.",
+        },
+        { status: 401 }
+      );
     }
 
-    return NextResponse.json(
-      { success: false, message: 'Usuario o contraseña incorrectos' },
-      { status: 401 }
-    );
+    // GENERAR TOKEN DE SESIÓN FIRMADO
+
+    const token = await crearSesion(rows[0].username);
+
+    // CREAR RESPUESTA
+
+    const response = NextResponse.json({
+      success: true,
+      message: "Autenticado correctamente.",
+    });
+
+    // ESTABLECER COOKIE SEGURA
+
+    response.cookies.set({
+      name: SESSION_COOKIE,
+      value: token,
+      ...obtenerConfiguracionCookie(),
+    });
+
+    return response;
+
   } catch (error) {
-    console.error(error);
+
+    console.error("Error al iniciar sesión:", error);
+
     return NextResponse.json(
-      { success: false, message: 'Error interno conectando a la base de datos' },
+      {
+        success: false,
+        message: "Error interno al iniciar sesión.",
+      },
       { status: 500 }
     );
+
+  } finally {
+
+    // CERRAR CONEXIÓN AUNQUE OCURRA UN ERROR
+
+    if (connection) {
+      try {
+        await connection.end();
+      } catch (error) {
+        console.error("Error al cerrar conexión:", error);
+      }
+    }
+
   }
 }

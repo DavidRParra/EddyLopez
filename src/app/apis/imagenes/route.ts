@@ -1,15 +1,26 @@
 import { NextResponse } from "next/server";
-import { mkdir, writeFile, unlink } from "fs/promises";
+import type { NextRequest } from "next/server";
+import { mkdir, writeFile, unlink, access } from "fs/promises";
+import { randomUUID } from "crypto";
 import path from "path";
 import mysql from "mysql2/promise";
+import type { RowDataPacket, ResultSetHeader } from "mysql2";
+import { verificarSesion, SESSION_COOKIE } from "@/app/lib/auth";
+import {
+  STORAGE_DIRECTORIES,
+  comprobarEspacioDisponible,
+  obtenerEstadisticasAlmacenamiento,
+} from "@/app/lib/storage";
 
-// Ejecutar estas rutas exclusivamente en el servidor Node.js.
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-// Conexión a MySQL.
+// ======================================================
+// CONEXIÓN A MYSQL
+// ======================================================
+
 const pool = mysql.createPool({
-  host: process.env.DB_SERVER || "72.60.26.63",
+  host: process.env.DB_SERVER,
   user: process.env.DB_USER_LOGIN,
   password: process.env.DB_PASSWORD_LOGIN,
   database: process.env.DB_DATABASE_LOGIN,
@@ -19,12 +30,19 @@ const pool = mysql.createPool({
   queueLimit: 0,
 });
 
-// Directorio de almacenamiento externo en el VPS para imágenes.
-const UPLOAD_DIR = "/var/www/EddyLopez/imagenes";
+// ======================================================
+// CONFIGURACIÓN DE ALMACENAMIENTO
+// ======================================================
 
-const MAX_STORAGE_BYTES = 5 * 1024 * 1024 * 1024;
+const UPLOAD_DIR = STORAGE_DIRECTORIES.imagenes;
 
-type ImageRow = {
+const MAX_FILE_SIZE = 10 * 1024 * 1024;
+
+// ======================================================
+// TIPOS
+// ======================================================
+
+interface ImageRow extends RowDataPacket {
   id: number;
   title: string;
   file_name: string;
@@ -35,34 +53,71 @@ type ImageRow = {
   user_id: number;
   created_at: Date | string;
   username?: string | null;
-};
+}
+
+// ======================================================
+// FUNCIONES AUXILIARES
+// ======================================================
 
 function errorResponse(message: string, status: number) {
   return NextResponse.json(
-    { success: false, error: message },
+    {
+      success: false,
+      error: message,
+      message,
+    },
     { status }
   );
 }
 
-function sanitizeFileName(name: string) {
-  return path
-    .basename(name)
-    .replace(/[^a-zA-Z0-9._-]/g, "_");
+// ======================================================
+// VALIDAR SESIÓN ADMINISTRATIVA
+// ======================================================
+
+async function validarAdministrador(req: NextRequest) {
+  const token = req.cookies.get(SESSION_COOKIE)?.value;
+
+  return verificarSesion(token);
 }
 
+function respuestaNoAutorizada() {
+  return errorResponse(
+    "Sesión inválida o expirada. Inicia sesión nuevamente.",
+    401
+  );
+}
+
+// ======================================================
+// VALIDAR RUTAS DE ARCHIVOS
+// ======================================================
+
 function getStoredFilePath(fileName: string) {
-  // No permitir nombres de archivo que escapen del directorio.
   if (
     !fileName ||
+    fileName === "." ||
+    fileName === ".." ||
     path.basename(fileName) !== fileName ||
     fileName.includes("/") ||
-    fileName.includes("\\")
+    fileName.includes("\\") ||
+    fileName.includes("\0")
   ) {
     throw new Error("Nombre de archivo no válido.");
   }
 
   return path.join(UPLOAD_DIR, fileName);
 }
+
+function obtenerRutaImagen(image: ImageRow) {
+  if (image.file_path !== `/images-srv/${image.file_name}`) {
+    throw new Error("Ruta de imagen inválida.");
+  }
+
+  return getStoredFilePath(image.file_name);
+}
+
+// ======================================================
+// VALIDACIONES
+// ======================================================
 
 function isValidId(value: unknown): value is string {
   return (
@@ -84,14 +139,33 @@ function isValidTitle(value: unknown): value is string {
 function isValidUbicacion(value: unknown): value is string {
   return (
     typeof value === "string" &&
-    ["carrusel", "portafolio"].includes(value.trim().toLowerCase())
+    ["carrusel", "portafolio"].includes(
+      value.trim().toLowerCase()
+    )
   );
 }
 
 function isValidOrden(value: unknown): boolean {
-  if (value === undefined || value === null || value === "") return true; // Valor por defecto opcional
+  if (
+    value === undefined ||
+    value === null ||
+    value === ""
+  ) {
+    return true;
+  }
+
+  if (typeof value !== "string") {
+    return false;
+  }
+
   const num = Number(value);
-  return !isNaN(num) && Number.isInteger(num) && num >= 0;
+
+  return (
+    /^\d+$/.test(value) &&
+    Number.isSafeInteger(num) &&
+    num >= 0 &&
+    num <= 2147483647
+  );
 }
 
 function isFile(value: FormDataEntryValue | null): value is File {
@@ -103,80 +177,168 @@ function isFile(value: FormDataEntryValue | null): value is File {
   );
 }
 
-function isValidImage(file: File) {
-  const extension = path
-    .extname(file.name)
-    .toLowerCase();
+// ======================================================
+// VALIDAR CONTENIDO DE IMÁGENES
+// ======================================================
 
-  const allowedExtensions = [
-    ".jpg",
-    ".jpeg",
-    ".png",
-    ".webp",
-    ".svg",
-    ".avif",
-  ];
+async function validarImagen(file: File) {
+  if (file.size === 0 || file.size > MAX_FILE_SIZE) {
+    return null;
+  }
 
-  return (
-    file.size > 0 &&
-    allowedExtensions.includes(extension) &&
-    file.type.startsWith("image/")
+  const buffer = Buffer.from(await file.arrayBuffer());
+
+  const extension = path.extname(file.name).toLowerCase();
+
+  const esJpeg =
+    buffer[0] === 0xff &&
+    buffer[1] === 0xd8 &&
+    buffer[2] === 0xff;
+
+  const esPng = buffer.subarray(0, 8).equals(
+    Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
   );
+
+  const esWebp =
+    buffer.toString("ascii", 0, 4) === "RIFF" &&
+    buffer.toString("ascii", 8, 12) === "WEBP";
+
+  const esAvif =
+    buffer.length >= 16 &&
+    buffer.toString("ascii", 4, 8) === "ftyp" &&
+    ["avif", "avis"].includes(
+      buffer.toString("ascii", 8, 12)
+    );
+
+  if (
+    esJpeg &&
+    [".jpg", ".jpeg"].includes(extension) &&
+    file.type === "image/jpeg"
+  ) {
+    return { buffer, extension: ".jpg" };
+  }
+
+  if (
+    esPng &&
+    extension === ".png" &&
+    file.type === "image/png"
+  ) {
+    return { buffer, extension: ".png" };
+  }
+
+  if (
+    esWebp &&
+    extension === ".webp" &&
+    file.type === "image/webp"
+  ) {
+    return { buffer, extension: ".webp" };
+  }
+
+  if (
+    esAvif &&
+    extension === ".avif" &&
+    file.type === "image/avif"
+  ) {
+    return { buffer, extension: ".avif" };
+  }
+
+  return null;
 }
 
 // ======================================================
-// GET: Obtener imágenes y espacio usado
+// GET: CONSULTAR IMÁGENES
 // ======================================================
-export async function GET(req: Request) {
+
+export async function GET(req: NextRequest) {
   try {
     const { searchParams } = new URL(req.url);
+
     const ubicacion = searchParams.get("ubicacion");
 
-    let query = `
-      SELECT 
-         i.id,
-         i.title,
-         i.file_name,
-         i.file_path,
-         i.file_size,
-         i.ubicacion,
-         i.orden,
-         i.user_id,
-         i.created_at,
-         a.username
-      FROM imagenes i
-      LEFT JOIN admins a ON a.id = i.user_id
-    `;
-    let params: any[] = [];
+    const sesion = await validarAdministrador(req);
 
-    if (ubicacion) {
-      query += ` WHERE i.ubicacion = ?`;
-      params.push(ubicacion);
+    if (ubicacion !== null && !isValidUbicacion(ubicacion)) {
+      return errorResponse("Ubicación inválida.", 400);
     }
 
-    // Ordenar principal por ubicación, luego por el campo orden ascendente, y finalmente por fecha
-    query += ` ORDER BY i.ubicacion ASC, i.orden ASC, i.created_at DESC`;
+    // CONSULTAR INFORMACIÓN SEGÚN EL TIPO DE ACCESO
 
-    const [rows] = await pool.query(query, params);
+    let query = `
+      SELECT
+        i.id,
+        i.title,
+        i.file_name,
+        i.file_path,
+        i.file_size,
+        i.ubicacion,
+        i.orden,
+        i.created_at
+        ${sesion ? ", i.user_id, a.username" : ""}
+      FROM imagenes i
+      ${sesion ? "LEFT JOIN admins a ON a.id = i.user_id" : ""}
+    `;
 
-    const [sumRows] = await pool.query(
-      `SELECT COALESCE(SUM(file_size), 0) AS total_size
-       FROM imagenes`
+    const params: string[] = [];
+
+    if (ubicacion) {
+      query += " WHERE i.ubicacion = ?";
+      params.push(ubicacion.trim().toLowerCase());
+    }
+
+    query += `
+      ORDER BY
+        i.ubicacion ASC,
+        i.orden ASC,
+        i.created_at DESC
+    `;
+
+    const [rows] = await pool.execute<RowDataPacket[]>(
+      query,
+      params
     );
 
-    const images = rows as ImageRow[];
-    const totals = sumRows as Array<{ total_size: number | string }>;
+    const images = rows.map((image) => ({
+      ...image,
+      file_size: Number(image.file_size),
+      orden: Number(image.orden),
+    }));
 
-    const totalBytes = Number(totals[0]?.total_size ?? 0);
-    const usedGB = (totalBytes / (1024 ** 3)).toFixed(3);
+    // RESPUESTA PÚBLICA
 
-    return NextResponse.json({
-      success: true,
-      images,
-      usedStorageBytes: totalBytes,
-      usedStorageGB: usedGB,
-      maxStorageGB: 5,
-    });
+    if (!sesion) {
+      return NextResponse.json(
+        {
+          success: true,
+          images,
+        },
+        {
+          headers: {
+            "Cache-Control": "private, no-store",
+          },
+        }
+      );
+    }
+
+    // OBTENER ALMACENAMIENTO GENERAL COMPARTIDO
+
+    const estadisticas =
+      await obtenerEstadisticasAlmacenamiento();
+
+    // RESPUESTA ADMINISTRATIVA
+
+    return NextResponse.json(
+      {
+        success: true,
+        images,
+        ...estadisticas,
+      },
+      {
+        headers: {
+          "Cache-Control": "private, no-store",
+        },
+      }
+    );
+
   } catch (error) {
     console.error("Error al obtener imágenes:", error);
 
@@ -188,9 +350,19 @@ export async function GET(req: Request) {
 }
 
 // ======================================================
-// POST: Subir una imagen nueva.
+// POST: SUBIR NUEVA IMAGEN
 // ======================================================
-export async function POST(req: Request) {
+
+export async function POST(req: NextRequest) {
+
+  // VERIFICAR SESIÓN
+
+  const sesion = await validarAdministrador(req);
+
+  if (!sesion) {
+    return respuestaNoAutorizada();
+  }
+
   let savedFilePath: string | null = null;
 
   try {
@@ -200,17 +372,17 @@ export async function POST(req: Request) {
     const titleValue = formData.get("title");
     const ubicacionValue = formData.get("ubicacion");
     const ordenValue = formData.get("orden");
-    const userIdValue = formData.get("user_id");
+
+    // VALIDAR FORMULARIO
 
     if (
       !isFile(fileValue) ||
       !isValidTitle(titleValue) ||
       !isValidUbicacion(ubicacionValue) ||
-      !isValidOrden(ordenValue) ||
-      !isValidId(userIdValue)
+      !isValidOrden(ordenValue)
     ) {
       return errorResponse(
-        "Faltan datos obligatorios o son inválidos. Verifica el título, el archivo, la ubicación ('carrusel' o 'portafolio'), el orden y el administrador.",
+        "Verifica el título, el archivo, la ubicación y el orden.",
         400
       );
     }
@@ -219,63 +391,88 @@ export async function POST(req: Request) {
     const title = titleValue.trim();
     const ubicacion = ubicacionValue.trim().toLowerCase();
     const orden = ordenValue ? Number(ordenValue) : 0;
-    const userId = Number(userIdValue);
 
-    if (!isValidImage(file)) {
+    // VALIDAR TAMAÑO
+
+    if (file.size > MAX_FILE_SIZE) {
       return errorResponse(
-        "El archivo debe ser una imagen válida en formato JPG, JPEG, PNG, WEBP, SVG o AVIF.",
+        "La imagen supera el límite de 10 MB.",
         400
       );
     }
 
-    // Comprobar que el administrador exista.
-    const [adminRows] = await pool.query(
-      "SELECT id FROM admins WHERE id = ? LIMIT 1",
-      [userId]
+    // VALIDAR CONTENIDO
+
+    const imagenValidada = await validarImagen(file);
+
+    if (!imagenValidada) {
+      return errorResponse(
+        "Selecciona una imagen válida JPG, JPEG, PNG, WEBP o AVIF.",
+        400
+      );
+    }
+
+    // OBTENER ADMINISTRADOR DESDE LA SESIÓN
+
+    const [adminRows] = await pool.execute<RowDataPacket[]>(
+      `SELECT id
+       FROM admins
+       WHERE username = ?
+       LIMIT 2`,
+      [sesion.username]
     );
 
-    if ((adminRows as Array<{ id: number }>).length === 0) {
+    if (adminRows.length !== 1) {
       return errorResponse(
-        "El administrador indicado no existe.",
+        "No se pudo identificar al administrador de la sesión.",
+        401
+      );
+    }
+
+    const userId = Number(adminRows[0].id);
+
+    // COMPROBAR ALMACENAMIENTO GENERAL
+
+    const almacenamiento =
+      await comprobarEspacioDisponible(file.size);
+
+    if (!almacenamiento.permitido) {
+      return errorResponse(
+        `No hay suficiente almacenamiento. Uso general: ${almacenamiento.usedStorageGB} GB de ${almacenamiento.maxStorageGB} GB. Espacio disponible: ${almacenamiento.availableStorageGB} GB.`,
         400
       );
     }
 
-    // Comprobar almacenamiento actual.
-    const [sumRows] = await pool.query(
-      `SELECT COALESCE(SUM(file_size), 0) AS total_size
-       FROM imagenes`
-    );
-
-    const totals = sumRows as Array<{ total_size: number | string }>;
-    const currentSize = Number(totals[0]?.total_size ?? 0);
-
-    if (currentSize + file.size > MAX_STORAGE_BYTES) {
-      return errorResponse(
-        `No hay suficiente espacio. Uso actual: ${(currentSize / (1024 ** 3)).toFixed(2)} GB de 5 GB.`,
-        400
-      );
-    }
+    // GUARDAR ARCHIVO FÍSICO
 
     await mkdir(UPLOAD_DIR, { recursive: true });
 
-    const uniqueSuffix =
-      `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
-
     const fileName =
-      `${uniqueSuffix}-${sanitizeFileName(file.name)}`;
+      `${randomUUID()}${imagenValidada.extension}`;
 
     savedFilePath = getStoredFilePath(fileName);
 
-    const buffer = Buffer.from(await file.arrayBuffer());
-
-    await writeFile(savedFilePath, buffer);
+    await writeFile(
+      savedFilePath,
+      imagenValidada.buffer,
+      { flag: "wx" }
+    );
 
     const relativePath = `/images-srv/${fileName}`;
 
-    await pool.query(
+    // REGISTRAR IMAGEN EN MYSQL
+
+    await pool.execute<ResultSetHeader>(
       `INSERT INTO imagenes
-         (title, file_name, file_path, file_size, ubicacion, orden, user_id)
+       (
+         title,
+         file_name,
+         file_path,
+         file_size,
+         ubicacion,
+         orden,
+         user_id
+       )
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
       [
         title,
@@ -288,6 +485,8 @@ export async function POST(req: Request) {
       ]
     );
 
+    savedFilePath = null;
+
     return NextResponse.json(
       {
         success: true,
@@ -295,9 +494,18 @@ export async function POST(req: Request) {
       },
       { status: 201 }
     );
+
   } catch (error) {
+
+    // LIMPIAR ARCHIVO SI FALLA EL REGISTRO
+
     if (savedFilePath) {
-      await unlink(savedFilePath).catch(() => {});
+      await unlink(savedFilePath).catch((cleanupError) => {
+        console.error(
+          "Error al limpiar archivo:",
+          cleanupError
+        );
+      });
     }
 
     console.error("Error al subir imagen:", error);
@@ -310,9 +518,19 @@ export async function POST(req: Request) {
 }
 
 // ======================================================
-// PUT: Actualizar título, ubicación, orden o reemplazar imagen.
+// PUT: ACTUALIZAR IMAGEN
 // ======================================================
-export async function PUT(req: Request) {
+
+export async function PUT(req: NextRequest) {
+
+  // VERIFICAR SESIÓN
+
+  const sesion = await validarAdministrador(req);
+
+  if (!sesion) {
+    return respuestaNoAutorizada();
+  }
+
   let newFilePath: string | null = null;
 
   try {
@@ -324,6 +542,8 @@ export async function PUT(req: Request) {
     const ordenValue = formData.get("orden");
     const fileValue = formData.get("file");
 
+    // VALIDAR DATOS
+
     if (
       !isValidId(idValue) ||
       !isValidTitle(titleValue) ||
@@ -331,7 +551,7 @@ export async function PUT(req: Request) {
       !isValidOrden(ordenValue)
     ) {
       return errorResponse(
-        "El ID, un título válido, una ubicación válida ('carrusel' o 'portafolio') y un orden válido son obligatorios.",
+        "El ID, el título, la ubicación y el orden deben ser válidos.",
         400
       );
     }
@@ -352,107 +572,167 @@ export async function PUT(req: Request) {
     const orden = ordenValue ? Number(ordenValue) : 0;
     const file = isFile(fileValue) ? fileValue : null;
 
-    const [rows] = await pool.query(
+    // CONSULTAR IMAGEN EXISTENTE
+
+    const [rows] = await pool.execute<ImageRow[]>(
       "SELECT * FROM imagenes WHERE id = ? LIMIT 1",
       [id]
     );
 
-    const existingImages = rows as ImageRow[];
-
-    if (existingImages.length === 0) {
+    if (rows.length === 0) {
       return errorResponse("Imagen no encontrada.", 404);
     }
 
-    const currentImage = existingImages[0];
+    const currentImage = rows[0];
 
     let newFileName = currentImage.file_name;
     let updatedFilePath = currentImage.file_path;
     let newFileSize = Number(currentImage.file_size);
 
-    // Si se envió un archivo, comprobarlo y guardarlo primero.
+    let oldFilePath: string | null = null;
+
+    // REEMPLAZAR ARCHIVO SI SE ENVÍA UNO NUEVO
+
     if (file && file.size > 0) {
-      if (!isValidImage(file)) {
+
+      if (file.size > MAX_FILE_SIZE) {
         return errorResponse(
-          "El archivo debe ser una imagen válida en formato JPG, JPEG, PNG, WEBP, SVG o AVIF.",
+          "La imagen supera el límite de 10 MB.",
           400
         );
       }
 
-      const [sumRows] = await pool.query(
-        `SELECT COALESCE(SUM(file_size), 0) AS total_size
-         FROM imagenes
-         WHERE id <> ?`,
-        [id]
-      );
+      const imagenValidada = await validarImagen(file);
 
-      const totals = sumRows as Array<{
-        total_size: number | string;
-      }>;
-
-      const currentSizeWithoutThis = Number(
-        totals[0]?.total_size ?? 0
-      );
-
-      if (
-        currentSizeWithoutThis + file.size >
-        MAX_STORAGE_BYTES
-      ) {
+      if (!imagenValidada) {
         return errorResponse(
-          "El nuevo archivo excede el límite de almacenamiento de 5 GB.",
+          "Selecciona una imagen válida JPG, JPEG, PNG, WEBP o AVIF.",
           400
         );
       }
+
+      // COMPROBAR ARCHIVO ORIGINAL
+
+      try {
+        oldFilePath = obtenerRutaImagen(currentImage);
+
+        await access(oldFilePath);
+
+      } catch (error) {
+        console.error(
+          "Archivo original no disponible:",
+          error
+        );
+
+        return errorResponse(
+          "La imagen original no está disponible en este entorno. No se realizaron cambios.",
+          409
+        );
+      }
+
+      // COMPROBAR ALMACENAMIENTO GENERAL
+      // CONSERVAR LA IMAGEN ORIGINAL HASTA GUARDAR LA NUEVA
+
+      const almacenamiento =
+        await comprobarEspacioDisponible(file.size);
+
+      if (!almacenamiento.permitido) {
+        return errorResponse(
+          `No hay suficiente espacio para reemplazar la imagen. Espacio disponible: ${almacenamiento.availableStorageGB} GB.`,
+          400
+        );
+      }
+
+      // GUARDAR NUEVA IMAGEN
 
       await mkdir(UPLOAD_DIR, { recursive: true });
 
-      const uniqueSuffix =
-        `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
-
       newFileName =
-        `${uniqueSuffix}-${sanitizeFileName(file.name)}`;
+        `${randomUUID()}${imagenValidada.extension}`;
 
       newFilePath = getStoredFilePath(newFileName);
 
-      const buffer = Buffer.from(await file.arrayBuffer());
-
-      await writeFile(newFilePath, buffer);
+      await writeFile(
+        newFilePath,
+        imagenValidada.buffer,
+        { flag: "wx" }
+      );
 
       updatedFilePath = `/images-srv/${newFileName}`;
       newFileSize = file.size;
     }
 
-    try {
-      await pool.query(
-        `UPDATE imagenes
-         SET title = ?, file_name = ?, file_path = ?, file_size = ?, ubicacion = ?, orden = ?
-         WHERE id = ?`,
-        [
-          title,
-          newFileName,
-          updatedFilePath,
-          newFileSize,
-          ubicacion,
-          orden,
-          id,
-        ]
-      );
-    } catch (error) {
+    // ACTUALIZAR REGISTRO
+    // COMPROBAR QUE EL ARCHIVO NO HAYA CAMBIADO
+
+    const [result] = await pool.execute<ResultSetHeader>(
+      `UPDATE imagenes
+       SET
+         title = ?,
+         file_name = ?,
+         file_path = ?,
+         file_size = ?,
+         ubicacion = ?,
+         orden = ?
+       WHERE id = ?
+         AND file_name = ?`,
+      [
+        title,
+        newFileName,
+        updatedFilePath,
+        newFileSize,
+        ubicacion,
+        orden,
+        id,
+        currentImage.file_name,
+      ]
+    );
+
+    if (result.affectedRows === 0) {
+
       if (newFilePath) {
-        await unlink(newFilePath).catch(() => {});
+        await unlink(newFilePath).catch(console.error);
+        newFilePath = null;
       }
 
-      throw error;
+      const [existentes] = await pool.execute<ImageRow[]>(
+        "SELECT * FROM imagenes WHERE id = ? LIMIT 1",
+        [id]
+      );
+
+      if (
+        existentes.length > 0 &&
+        !oldFilePath &&
+        existentes[0].file_name === currentImage.file_name &&
+        existentes[0].title === title &&
+        existentes[0].ubicacion === ubicacion &&
+        Number(existentes[0].orden) === orden
+      ) {
+        return NextResponse.json({
+          success: true,
+          message: "La imagen no requiere cambios.",
+        });
+      }
+
+      return errorResponse(
+        "La imagen fue modificada o eliminada. Recarga el listado.",
+        409
+      );
     }
 
-    // Solo después de actualizar MySQL se elimina el archivo anterior.
-    if (newFilePath) {
-      try {
-        const oldPath = getStoredFilePath(
-          currentImage.file_name
-        );
+    newFilePath = null;
 
-        await unlink(oldPath);
+    // ELIMINAR ARCHIVO ANTERIOR
+
+    let oldFileDeleted = true;
+
+    if (oldFilePath) {
+      try {
+        await unlink(oldFilePath);
+
       } catch (error) {
+        oldFileDeleted = false;
+
         console.error(
           "No se pudo eliminar el archivo anterior:",
           error
@@ -462,9 +742,18 @@ export async function PUT(req: Request) {
 
     return NextResponse.json({
       success: true,
-      message: "Imagen actualizada correctamente.",
+      message: oldFileDeleted
+        ? "Imagen actualizada correctamente."
+        : "Imagen actualizada, pero el archivo anterior requiere revisión.",
+      oldFileDeleted,
     });
+
   } catch (error) {
+
+    if (newFilePath) {
+      await unlink(newFilePath).catch(console.error);
+    }
+
     console.error("Error al actualizar imagen:", error);
 
     return errorResponse(
@@ -475,11 +764,22 @@ export async function PUT(req: Request) {
 }
 
 // ======================================================
-// DELETE: Eliminar una imagen y su registro.
+// DELETE: ELIMINAR IMAGEN
 // ======================================================
-export async function DELETE(req: Request) {
+
+export async function DELETE(req: NextRequest) {
+
+  // VERIFICAR SESIÓN
+
+  const sesion = await validarAdministrador(req);
+
+  if (!sesion) {
+    return respuestaNoAutorizada();
+  }
+
   try {
     const { searchParams } = new URL(req.url);
+
     const idValue = searchParams.get("id");
 
     if (!isValidId(idValue)) {
@@ -491,30 +791,60 @@ export async function DELETE(req: Request) {
 
     const id = Number(idValue);
 
-    const [rows] = await pool.query(
+    // CONSULTAR IMAGEN
+
+    const [rows] = await pool.execute<ImageRow[]>(
       "SELECT * FROM imagenes WHERE id = ? LIMIT 1",
       [id]
     );
 
-    const images = rows as ImageRow[];
-
-    if (images.length === 0) {
+    if (rows.length === 0) {
       return errorResponse("Imagen no encontrada.", 404);
     }
 
-    const image = images[0];
+    const image = rows[0];
 
-    // Eliminar primero el registro de MySQL.
-    await pool.query(
-      "DELETE FROM imagenes WHERE id = ?",
-      [id]
+    let filePath: string;
+
+    // COMPROBAR DISPONIBILIDAD DEL ARCHIVO
+
+    try {
+      filePath = obtenerRutaImagen(image);
+
+      await access(filePath);
+
+    } catch (error) {
+      console.error("Archivo no disponible:", error);
+
+      return errorResponse(
+        "La imagen no está disponible en este entorno. No se eliminó el registro.",
+        409
+      );
+    }
+
+    // ELIMINAR REGISTRO
+
+    const [result] = await pool.execute<ResultSetHeader>(
+      `DELETE FROM imagenes
+       WHERE id = ?
+         AND file_name = ?`,
+      [id, image.file_name]
     );
+
+    if (result.affectedRows === 0) {
+      return errorResponse(
+        "La imagen fue modificada o eliminada. Recarga el listado.",
+        409
+      );
+    }
+
+    // ELIMINAR ARCHIVO FÍSICO
 
     let fileDeleted = true;
 
     try {
-      const filePath = getStoredFilePath(image.file_name);
       await unlink(filePath);
+
     } catch (error) {
       fileDeleted = false;
 
@@ -531,6 +861,7 @@ export async function DELETE(req: Request) {
         : "El registro se eliminó, pero el archivo físico requiere limpieza manual.",
       fileDeleted,
     });
+
   } catch (error) {
     console.error("Error al eliminar imagen:", error);
 

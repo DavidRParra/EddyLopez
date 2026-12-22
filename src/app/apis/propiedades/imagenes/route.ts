@@ -1,43 +1,86 @@
 import { NextResponse } from "next/server";
-import { mkdir, writeFile, unlink } from "fs/promises";
-import { randomUUID } from "crypto";
-import path from "path";
+import type { NextRequest } from "next/server";
+import { mkdir, unlink, access, open } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import path from "node:path";
 import dbInmuebles from "@/app/lib/db-inmuebles";
 import type { RowDataPacket, ResultSetHeader } from "mysql2";
+import { verificarSesion, SESSION_COOKIE } from "@/app/lib/auth";
+import { comprobarEspacioDisponible } from "@/app/lib/storage";
+
+import {
+  INMUEBLES_UPLOAD_DIR,
+  INMUEBLES_PUBLIC_PATH,
+  INMUEBLES_MAX_FILE_SIZE,
+  obtenerRutaImagenInmueble,
+} from "@/app/lib/storage-inmuebles";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-const UPLOAD_DIR =
-  process.env.NODE_ENV === "development"
-    ? path.join(process.cwd(), "public", "images-srv")
-    : "/var/www/EddyLopez/imagenes";
+// ======================================================
+// FUNCIONES AUXILIARES
+// ======================================================
 
-const MAX_FILE_SIZE = 10 * 1024 * 1024;
+function respuestaError(message: string, status = 400) {
+  return NextResponse.json(
+    { success: false, message },
+    { status }
+  );
+}
+
+function idValido(id: unknown): id is number {
+  return (
+    typeof id === "number" &&
+    Number.isSafeInteger(id) &&
+    id > 0
+  );
+}
+
+async function validarAdministrador(request: NextRequest) {
+  const token = request.cookies.get(SESSION_COOKIE)?.value;
+
+  return verificarSesion(token);
+}
+
+function respuestaNoAutorizada() {
+  return respuestaError(
+    "Sesión inválida o expirada. Inicia sesión nuevamente.",
+    401
+  );
+}
 
 // ======================================================
 // GET: CONSULTAR FOTOGRAFÍAS
 // ======================================================
 
-export async function GET(request: Request) {
-
+export async function GET(request: NextRequest) {
   try {
-
     const { searchParams } = new URL(request.url);
-    const propiedadId = Number(searchParams.get("propiedad_id"));
 
-    if (!Number.isSafeInteger(propiedadId) || propiedadId <= 0) {
-      return NextResponse.json(
-        { success: false, message: "ID de propiedad inválido." },
-        { status: 400 }
-      );
+    const propiedadId = Number(
+      searchParams.get("propiedad_id")
+    );
+
+    if (!idValido(propiedadId)) {
+      return respuestaError("ID de propiedad inválido.");
     }
 
+    // COMPROBAR SI ES ADMINISTRADOR
+
+    const sesion = await validarAdministrador(request);
+
+    // CONSULTAR FOTOGRAFÍAS SEGÚN EL TIPO DE ACCESO
+
     const [rows] = await dbInmuebles.execute<RowDataPacket[]>(
-      `SELECT * FROM imagenes_propiedades
-       WHERE propiedad_id = ?
-       ORDER BY orden ASC, id ASC`,
-      [propiedadId]
+      `SELECT i.*
+       FROM imagenes_propiedades i
+       INNER JOIN propiedades p
+         ON p.id = i.propiedad_id
+       WHERE i.propiedad_id = ?
+         AND (? = 1 OR p.estado = 'disponible')
+       ORDER BY i.orden ASC, i.id ASC`,
+      [propiedadId, sesion ? 1 : 0]
     );
 
     const imagenes = rows.map((imagen) => ({
@@ -46,20 +89,25 @@ export async function GET(request: Request) {
       orden: Number(imagen.orden),
     }));
 
-    return NextResponse.json({
-      success: true,
-      imagenes,
-    });
-
-  } catch (error) {
-
-    console.error("Error al consultar imágenes:", error);
-
     return NextResponse.json(
-      { success: false, message: "Error al consultar imágenes." },
-      { status: 500 }
+      {
+        success: true,
+        imagenes,
+      },
+      {
+        headers: {
+          "Cache-Control": "private, no-store",
+        },
+      }
     );
 
+  } catch (error) {
+    console.error("Error al consultar imágenes:", error);
+
+    return respuestaError(
+      "Error al consultar imágenes.",
+      500
+    );
   }
 }
 
@@ -67,40 +115,37 @@ export async function GET(request: Request) {
 // POST: SUBIR FOTOGRAFÍAS
 // ======================================================
 
-export async function POST(request: Request) {
+export async function POST(request: NextRequest) {
 
-  if (process.env.NODE_ENV !== "development") {
-    return NextResponse.json(
-      { success: false, message: "Operación no habilitada." },
-      { status: 403 }
-    );
+  // VERIFICAR SESIÓN
+
+  const sesion = await validarAdministrador(request);
+
+  if (!sesion) {
+    return respuestaNoAutorizada();
   }
 
   let savedFilePath: string | null = null;
 
   try {
-
     const formData = await request.formData();
 
     const file = formData.get("file");
-    const propiedadId = Number(formData.get("propiedad_id"));
+
+    const propiedadId = Number(
+      formData.get("propiedad_id")
+    );
 
     // VALIDAR PROPIEDAD
 
-    if (!Number.isSafeInteger(propiedadId) || propiedadId <= 0) {
-      return NextResponse.json(
-        { success: false, message: "ID de propiedad inválido." },
-        { status: 400 }
-      );
+    if (!idValido(propiedadId)) {
+      return respuestaError("ID de propiedad inválido.");
     }
 
     // VALIDAR ARCHIVO
 
     if (!(file instanceof File) || file.size === 0) {
-      return NextResponse.json(
-        { success: false, message: "Selecciona una imagen." },
-        { status: 400 }
-      );
+      return respuestaError("Selecciona una imagen.");
     }
 
     const formatosPermitidos = [
@@ -110,31 +155,25 @@ export async function POST(request: Request) {
     ];
 
     if (!formatosPermitidos.includes(file.type)) {
-      return NextResponse.json(
-        { success: false, message: "Formato de imagen inválido." },
-        { status: 400 }
-      );
+      return respuestaError("Formato de imagen inválido.");
     }
 
-    if (file.size > MAX_FILE_SIZE) {
-      return NextResponse.json(
-        { success: false, message: "La imagen supera los 10 MB." },
-        { status: 400 }
-      );
+    // VALIDAR TAMAÑO INDIVIDUAL
+
+    if (file.size > INMUEBLES_MAX_FILE_SIZE) {
+      return respuestaError("La imagen supera los 10 MB.");
     }
 
     // COMPROBAR QUE LA PROPIEDAD EXISTA
 
-    const [propiedades] = await dbInmuebles.execute<RowDataPacket[]>(
-      "SELECT id FROM propiedades WHERE id = ?",
-      [propiedadId]
-    );
+    const [propiedades] =
+      await dbInmuebles.execute<RowDataPacket[]>(
+        "SELECT id FROM propiedades WHERE id = ?",
+        [propiedadId]
+      );
 
     if (propiedades.length === 0) {
-      return NextResponse.json(
-        { success: false, message: "Propiedad no encontrada." },
-        { status: 404 }
-      );
+      return respuestaError("Propiedad no encontrada.", 404);
     }
 
     const buffer = Buffer.from(await file.arrayBuffer());
@@ -155,29 +194,62 @@ export async function POST(request: Request) {
       buffer.toString("ascii", 8, 12) === "WEBP";
 
     const extension =
-      esJpeg && file.type === "image/jpeg" ? ".jpg" :
-      esPng && file.type === "image/png" ? ".png" :
-      esWebp && file.type === "image/webp" ? ".webp" :
-      null;
+      esJpeg && file.type === "image/jpeg"
+        ? ".jpg"
+        : esPng && file.type === "image/png"
+          ? ".png"
+          : esWebp && file.type === "image/webp"
+            ? ".webp"
+            : null;
 
     if (!extension) {
-      return NextResponse.json(
-        { success: false, message: "Contenido de imagen inválido." },
-        { status: 400 }
+      return respuestaError("Contenido de imagen inválido.");
+    }
+
+    // ==================================================
+    // COMPROBAR ALMACENAMIENTO GENERAL COMPARTIDO
+    // ==================================================
+
+    const almacenamiento =
+      await comprobarEspacioDisponible(file.size);
+
+    if (!almacenamiento.permitido) {
+      return respuestaError(
+        `No hay suficiente almacenamiento. Uso general: ${almacenamiento.usedStorageGB} GB de ${almacenamiento.maxStorageGB} GB. Espacio disponible: ${almacenamiento.availableStorageGB} GB.`
       );
     }
 
-    // GUARDAR ARCHIVO FÍSICO
+    // GENERAR NOMBRE ÚNICO
 
-    const fileName = `inmueble-${propiedadId}-${randomUUID()}${extension}`;
+    const fileName =
+      `inmueble-${propiedadId}-${randomUUID()}${extension}`;
 
-    await mkdir(UPLOAD_DIR, { recursive: true });
+    // CREAR DIRECTORIO DE INMUEBLES
 
-    savedFilePath = path.join(UPLOAD_DIR, fileName);
+    await mkdir(INMUEBLES_UPLOAD_DIR, {
+      recursive: true,
+    });
 
-    await writeFile(savedFilePath, buffer);
+    // GUARDAR ARCHIVO SIN SOBRESCRIBIR OTROS
 
-    const url = `/images-srv/${fileName}`;
+    const filePath = path.join(
+      INMUEBLES_UPLOAD_DIR,
+      fileName
+    );
+
+    const handle = await open(filePath, "wx");
+
+    savedFilePath = filePath;
+
+    try {
+      await handle.writeFile(buffer);
+    } finally {
+      await handle.close();
+    }
+
+    // GENERAR URL PÚBLICA
+
+    const url = `${INMUEBLES_PUBLIC_PATH}/${fileName}`;
 
     // REGISTRAR IMAGEN EN MYSQL
 
@@ -187,50 +259,63 @@ export async function POST(request: Request) {
     let esPortada: boolean;
 
     try {
-
       await connection.beginTransaction();
 
-      const [propiedad] = await connection.execute<RowDataPacket[]>(
-        "SELECT id FROM propiedades WHERE id = ? FOR UPDATE",
-        [propiedadId]
-      );
+      // BLOQUEAR PROPIEDAD
+
+      const [propiedad] =
+        await connection.execute<RowDataPacket[]>(
+          "SELECT id FROM propiedades WHERE id = ? FOR UPDATE",
+          [propiedadId]
+        );
 
       if (propiedad.length === 0) {
         throw new Error("La propiedad ya no existe.");
       }
 
-      const [imagenes] = await connection.execute<RowDataPacket[]>(
-        `SELECT COUNT(*) AS total,
-                COALESCE(MAX(orden), -1) AS ultimoOrden
-         FROM imagenes_propiedades
-         WHERE propiedad_id = ?`,
-        [propiedadId]
-      );
+      // CONSULTAR FOTOGRAFÍAS EXISTENTES
+
+      const [imagenes] =
+        await connection.execute<RowDataPacket[]>(
+          `SELECT COUNT(*) AS total,
+                  COALESCE(MAX(orden), -1) AS ultimoOrden
+           FROM imagenes_propiedades
+           WHERE propiedad_id = ?`,
+          [propiedadId]
+        );
+
+      // ASIGNAR PORTADA AUTOMÁTICAMENTE
 
       esPortada = Number(imagenes[0].total) === 0;
 
       const orden = Number(imagenes[0].ultimoOrden) + 1;
 
-      const [result] = await connection.execute<ResultSetHeader>(
-        `INSERT INTO imagenes_propiedades
-         (propiedad_id, url, es_portada, orden)
-         VALUES (?, ?, ?, ?)`,
-        [propiedadId, url, esPortada ? 1 : 0, orden]
-      );
+      // INSERTAR REGISTRO
+
+      const [result] =
+        await connection.execute<ResultSetHeader>(
+          `INSERT INTO imagenes_propiedades
+           (propiedad_id, url, es_portada, orden)
+           VALUES (?, ?, ?, ?)`,
+          [
+            propiedadId,
+            url,
+            esPortada ? 1 : 0,
+            orden,
+          ]
+        );
 
       imagenId = result.insertId;
 
       await connection.commit();
 
     } catch (error) {
-
       await connection.rollback();
+
       throw error;
 
     } finally {
-
       connection.release();
-
     }
 
     savedFilePath = null;
@@ -248,17 +333,23 @@ export async function POST(request: Request) {
 
   } catch (error) {
 
+    // ELIMINAR ARCHIVO SI FALLA EL REGISTRO
+
     if (savedFilePath) {
-      await unlink(savedFilePath).catch(() => {});
+      await unlink(savedFilePath).catch((cleanupError) => {
+        console.error(
+          "Error al limpiar archivo no registrado:",
+          cleanupError
+        );
+      });
     }
 
     console.error("Error al subir imagen:", error);
 
-    return NextResponse.json(
-      { success: false, message: "Error al subir la imagen." },
-      { status: 500 }
+    return respuestaError(
+      "Error al subir la imagen.",
+      500
     );
-
   }
 }
 
@@ -266,68 +357,63 @@ export async function POST(request: Request) {
 // PUT: CAMBIAR FOTOGRAFÍA DE PORTADA
 // ======================================================
 
-export async function PUT(request: Request) {
+export async function PUT(request: NextRequest) {
 
-  if (process.env.NODE_ENV !== "development") {
-    return NextResponse.json(
-      { success: false, message: "Operación no habilitada." },
-      { status: 403 }
-    );
+  // VERIFICAR SESIÓN
+
+  const sesion = await validarAdministrador(request);
+
+  if (!sesion) {
+    return respuestaNoAutorizada();
   }
 
   try {
+    const body = await request.json().catch(() => null);
 
-    const body = await request.json();
+    const id = body?.id;
+    const propiedadId = body?.propiedad_id;
 
-    const id = body.id;
-    const propiedadId = body.propiedad_id;
-
-    if (
-      !Number.isSafeInteger(id) ||
-      id <= 0 ||
-      !Number.isSafeInteger(propiedadId) ||
-      propiedadId <= 0
-    ) {
-      return NextResponse.json(
-        { success: false, message: "Identificadores inválidos." },
-        { status: 400 }
-      );
+    if (!idValido(id) || !idValido(propiedadId)) {
+      return respuestaError("Identificadores inválidos.");
     }
 
     const connection = await dbInmuebles.getConnection();
 
     try {
-
       await connection.beginTransaction();
 
-      const [propiedades] = await connection.execute<RowDataPacket[]>(
-        "SELECT id FROM propiedades WHERE id = ? FOR UPDATE",
-        [propiedadId]
-      );
+      // BLOQUEAR PROPIEDAD
+
+      const [propiedades] =
+        await connection.execute<RowDataPacket[]>(
+          "SELECT id FROM propiedades WHERE id = ? FOR UPDATE",
+          [propiedadId]
+        );
 
       if (propiedades.length === 0) {
-
         await connection.rollback();
 
-        return NextResponse.json(
-          { success: false, message: "Propiedad no encontrada." },
-          { status: 404 }
+        return respuestaError(
+          "Propiedad no encontrada.",
+          404
         );
       }
 
-      const [imagenes] = await connection.execute<RowDataPacket[]>(
-        `SELECT id FROM imagenes_propiedades
-         WHERE id = ? AND propiedad_id = ?`,
-        [id, propiedadId]
-      );
+      // COMPROBAR QUE LA IMAGEN PERTENEZCA A LA PROPIEDAD
+
+      const [imagenes] =
+        await connection.execute<RowDataPacket[]>(
+          `SELECT id FROM imagenes_propiedades
+           WHERE id = ? AND propiedad_id = ?`,
+          [id, propiedadId]
+        );
 
       if (imagenes.length === 0) {
-
         await connection.rollback();
 
-        return NextResponse.json(
-          { success: false, message: "Imagen no encontrada." },
-          { status: 404 }
+        return respuestaError(
+          "Imagen no encontrada.",
+          404
         );
       }
 
@@ -357,25 +443,21 @@ export async function PUT(request: Request) {
       });
 
     } catch (error) {
-
       await connection.rollback();
+
       throw error;
 
     } finally {
-
       connection.release();
-
     }
 
   } catch (error) {
-
     console.error("Error al cambiar portada:", error);
 
-    return NextResponse.json(
-      { success: false, message: "Error al cambiar la portada." },
-      { status: 500 }
+    return respuestaError(
+      "Error al cambiar la portada.",
+      500
     );
-
   }
 }
 
@@ -383,17 +465,17 @@ export async function PUT(request: Request) {
 // PATCH: GUARDAR ORDEN DE FOTOGRAFÍAS
 // ======================================================
 
-export async function PATCH(request: Request) {
+export async function PATCH(request: NextRequest) {
 
-  if (process.env.NODE_ENV !== "development") {
-    return NextResponse.json(
-      { success: false, message: "Operación no habilitada." },
-      { status: 403 }
-    );
+  // VERIFICAR SESIÓN
+
+  const sesion = await validarAdministrador(request);
+
+  if (!sesion) {
+    return respuestaNoAutorizada();
   }
 
   try {
-
     const body = await request.json().catch(() => null);
 
     const propiedadId = body?.propiedad_id;
@@ -402,63 +484,55 @@ export async function PATCH(request: Request) {
     // VALIDAR DATOS RECIBIDOS
 
     if (
-      !Number.isSafeInteger(propiedadId) ||
-      propiedadId <= 0 ||
+      !idValido(propiedadId) ||
       !Array.isArray(ids) ||
       ids.length === 0 ||
-      ids.some((id) => !Number.isSafeInteger(id) || id <= 0)
+      ids.some((id) => !idValido(id))
     ) {
-
-      return NextResponse.json(
-        { success: false, message: "Datos de ordenamiento inválidos." },
-        { status: 400 }
+      return respuestaError(
+        "Datos de ordenamiento inválidos."
       );
-
     }
 
     // EVITAR IDENTIFICADORES DUPLICADOS
 
     if (new Set(ids).size !== ids.length) {
-
-      return NextResponse.json(
-        { success: false, message: "Existen imágenes duplicadas." },
-        { status: 400 }
+      return respuestaError(
+        "Existen imágenes duplicadas."
       );
-
     }
 
     const connection = await dbInmuebles.getConnection();
 
     try {
-
       await connection.beginTransaction();
 
       // BLOQUEAR PROPIEDAD
 
-      const [propiedades] = await connection.execute<RowDataPacket[]>(
-        "SELECT id FROM propiedades WHERE id = ? FOR UPDATE",
-        [propiedadId]
-      );
-
-      if (propiedades.length === 0) {
-
-        await connection.rollback();
-
-        return NextResponse.json(
-          { success: false, message: "Propiedad no encontrada." },
-          { status: 404 }
+      const [propiedades] =
+        await connection.execute<RowDataPacket[]>(
+          "SELECT id FROM propiedades WHERE id = ? FOR UPDATE",
+          [propiedadId]
         );
 
+      if (propiedades.length === 0) {
+        await connection.rollback();
+
+        return respuestaError(
+          "Propiedad no encontrada.",
+          404
+        );
       }
 
       // CONSULTAR FOTOGRAFÍAS REALES
 
-      const [imagenes] = await connection.execute<RowDataPacket[]>(
-        `SELECT id
-         FROM imagenes_propiedades
-         WHERE propiedad_id = ?`,
-        [propiedadId]
-      );
+      const [imagenes] =
+        await connection.execute<RowDataPacket[]>(
+          `SELECT id
+           FROM imagenes_propiedades
+           WHERE propiedad_id = ?`,
+          [propiedadId]
+        );
 
       const idsExistentes = new Set(
         imagenes.map((imagen) => Number(imagen.id))
@@ -470,17 +544,12 @@ export async function PATCH(request: Request) {
         ids.length !== imagenes.length ||
         ids.some((id) => !idsExistentes.has(id))
       ) {
-
         await connection.rollback();
 
-        return NextResponse.json(
-          {
-            success: false,
-            message: "La galería ha cambiado. Recarga las fotografías.",
-          },
-          { status: 409 }
+        return respuestaError(
+          "La galería ha cambiado. Recarga las fotografías.",
+          409
         );
-
       }
 
       // ACTUALIZAR ORDEN
@@ -493,7 +562,6 @@ export async function PATCH(request: Request) {
            WHERE id = ? AND propiedad_id = ?`,
           [orden, ids[orden], propiedadId]
         );
-
       }
 
       await connection.commit();
@@ -504,25 +572,21 @@ export async function PATCH(request: Request) {
       });
 
     } catch (error) {
-
       await connection.rollback();
+
       throw error;
 
     } finally {
-
       connection.release();
-
     }
 
   } catch (error) {
-
     console.error("Error al ordenar fotografías:", error);
 
-    return NextResponse.json(
-      { success: false, message: "Error al guardar el orden." },
-      { status: 500 }
+    return respuestaError(
+      "Error al guardar el orden.",
+      500
     );
-
   }
 }
 
@@ -530,32 +594,27 @@ export async function PATCH(request: Request) {
 // DELETE: ELIMINAR FOTOGRAFÍA
 // ======================================================
 
-export async function DELETE(request: Request) {
+export async function DELETE(request: NextRequest) {
 
-  if (process.env.NODE_ENV !== "development") {
-    return NextResponse.json(
-      { success: false, message: "Operación no habilitada." },
-      { status: 403 }
-    );
+  // VERIFICAR SESIÓN
+
+  const sesion = await validarAdministrador(request);
+
+  if (!sesion) {
+    return respuestaNoAutorizada();
   }
 
   try {
-
     const { searchParams } = new URL(request.url);
 
     const id = Number(searchParams.get("id"));
-    const propiedadId = Number(searchParams.get("propiedad_id"));
 
-    if (
-      !Number.isSafeInteger(id) ||
-      id <= 0 ||
-      !Number.isSafeInteger(propiedadId) ||
-      propiedadId <= 0
-    ) {
-      return NextResponse.json(
-        { success: false, message: "Identificadores inválidos." },
-        { status: 400 }
-      );
+    const propiedadId = Number(
+      searchParams.get("propiedad_id")
+    );
+
+    if (!idValido(id) || !idValido(propiedadId)) {
+      return respuestaError("Identificadores inválidos.");
     }
 
     const connection = await dbInmuebles.getConnection();
@@ -563,71 +622,82 @@ export async function DELETE(request: Request) {
     let filePath: string;
 
     try {
-
       await connection.beginTransaction();
 
       // BLOQUEAR PROPIEDAD
 
-      const [propiedades] = await connection.execute<RowDataPacket[]>(
-        "SELECT id FROM propiedades WHERE id = ? FOR UPDATE",
-        [propiedadId]
-      );
-
-      if (propiedades.length === 0) {
-
-        await connection.rollback();
-
-        return NextResponse.json(
-          { success: false, message: "Propiedad no encontrada." },
-          { status: 404 }
+      const [propiedades] =
+        await connection.execute<RowDataPacket[]>(
+          "SELECT id FROM propiedades WHERE id = ? FOR UPDATE",
+          [propiedadId]
         );
 
+      if (propiedades.length === 0) {
+        await connection.rollback();
+
+        return respuestaError(
+          "Propiedad no encontrada.",
+          404
+        );
       }
 
       // BUSCAR FOTOGRAFÍA
 
-      const [imagenes] = await connection.execute<RowDataPacket[]>(
-        `SELECT * FROM imagenes_propiedades
-         WHERE id = ? AND propiedad_id = ?`,
-        [id, propiedadId]
-      );
-
-      if (imagenes.length === 0) {
-
-        await connection.rollback();
-
-        return NextResponse.json(
-          { success: false, message: "Imagen no encontrada." },
-          { status: 404 }
+      const [imagenes] =
+        await connection.execute<RowDataPacket[]>(
+          `SELECT * FROM imagenes_propiedades
+           WHERE id = ? AND propiedad_id = ?`,
+          [id, propiedadId]
         );
 
+      if (imagenes.length === 0) {
+        await connection.rollback();
+
+        return respuestaError(
+          "Imagen no encontrada.",
+          404
+        );
       }
 
       const imagen = imagenes[0];
 
-      // VALIDAR RUTA DEL ARCHIVO
+      // OBTENER RUTA FÍSICA
+      // COMPATIBLE CON IMÁGENES ANTIGUAS Y NUEVAS
 
-      const fileName = path.basename(imagen.url);
+      const rutaImagen = obtenerRutaImagenInmueble(
+        imagen.url,
+        propiedadId
+      );
 
-      const formatoValido =
-        /^inmueble-\d+-[a-f0-9-]{36}\.(jpg|png|webp)$/i;
-
-      if (
-        !formatoValido.test(fileName) ||
-        !fileName.startsWith(`inmueble-${propiedadId}-`) ||
-        imagen.url !== `/images-srv/${fileName}`
-      ) {
-
+      if (!rutaImagen) {
         await connection.rollback();
 
-        return NextResponse.json(
-          { success: false, message: "Ruta de imagen inválida." },
-          { status: 400 }
+        return respuestaError(
+          "Ruta de imagen inválida."
         );
-
       }
 
-      filePath = path.join(UPLOAD_DIR, fileName);
+      filePath = rutaImagen;
+
+      // COMPROBAR DISPONIBILIDAD DEL ARCHIVO FÍSICO
+
+      try {
+        await access(filePath);
+
+      } catch (error) {
+        await connection.rollback();
+
+        console.error(
+          "No se puede acceder al archivo:",
+          filePath,
+          error
+        );
+
+        return respuestaError(
+          "La fotografía no está disponible en este entorno. No se eliminó el registro.",
+          409
+        );
+      }
 
       // ELIMINAR REGISTRO
 
@@ -641,13 +711,14 @@ export async function DELETE(request: Request) {
 
       if (Boolean(imagen.es_portada)) {
 
-        const [restantes] = await connection.execute<RowDataPacket[]>(
-          `SELECT id FROM imagenes_propiedades
-           WHERE propiedad_id = ?
-           ORDER BY orden ASC, id ASC
-           LIMIT 1`,
-          [propiedadId]
-        );
+        const [restantes] =
+          await connection.execute<RowDataPacket[]>(
+            `SELECT id FROM imagenes_propiedades
+             WHERE propiedad_id = ?
+             ORDER BY orden ASC, id ASC
+             LIMIT 1`,
+            [propiedadId]
+          );
 
         if (restantes.length > 0) {
 
@@ -664,22 +735,18 @@ export async function DELETE(request: Request) {
              WHERE id = ? AND propiedad_id = ?`,
             [restantes[0].id, propiedadId]
           );
-
         }
-
       }
 
       await connection.commit();
 
     } catch (error) {
-
       await connection.rollback();
+
       throw error;
 
     } finally {
-
       connection.release();
-
     }
 
     // ELIMINAR ARCHIVO FÍSICO
@@ -687,15 +754,15 @@ export async function DELETE(request: Request) {
     let fileDeleted = true;
 
     try {
-
       await unlink(filePath);
 
     } catch (error) {
-
       fileDeleted = false;
 
-      console.error("No se pudo eliminar el archivo:", error);
-
+      console.error(
+        "No se pudo eliminar el archivo:",
+        error
+      );
     }
 
     return NextResponse.json({
@@ -707,13 +774,11 @@ export async function DELETE(request: Request) {
     });
 
   } catch (error) {
-
     console.error("Error al eliminar imagen:", error);
 
-    return NextResponse.json(
-      { success: false, message: "Error al eliminar imagen." },
-      { status: 500 }
+    return respuestaError(
+      "Error al eliminar imagen.",
+      500
     );
-
   }
 }

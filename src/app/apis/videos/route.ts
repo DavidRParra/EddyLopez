@@ -1,15 +1,26 @@
 import { NextResponse } from "next/server";
-import { mkdir, writeFile, unlink } from "fs/promises";
-import path from "path";
+import type { NextRequest } from "next/server";
+import { mkdir, unlink, access, open } from "node:fs/promises";
+import { randomUUID } from "node:crypto";
+import path from "node:path";
 import mysql from "mysql2/promise";
+import type { RowDataPacket, ResultSetHeader } from "mysql2";
+import { verificarSesion, SESSION_COOKIE } from "@/app/lib/auth";
+import {
+  STORAGE_DIRECTORIES,
+  comprobarEspacioDisponible,
+  obtenerEstadisticasAlmacenamiento,
+} from "@/app/lib/storage";
 
-// Ejecutar estas rutas exclusivamente en el servidor Node.js.
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
 
-// Conexión a MySQL.
+// ======================================================
+// CONEXIÓN A MYSQL
+// ======================================================
+
 const pool = mysql.createPool({
-  host: process.env.DB_SERVER || "72.60.26.63",
+  host: process.env.DB_SERVER,
   user: process.env.DB_USER_LOGIN,
   password: process.env.DB_PASSWORD_LOGIN,
   database: process.env.DB_DATABASE_LOGIN,
@@ -19,12 +30,23 @@ const pool = mysql.createPool({
   queueLimit: 0,
 });
 
-// Directorio de almacenamiento externo en el VPS (Opción 2 con Nginx).
-const UPLOAD_DIR = "/var/www/EddyLopez/videos";
+// ======================================================
+// CONFIGURACIÓN DE ALMACENAMIENTO
+// ======================================================
 
-const MAX_STORAGE_BYTES = 5 * 1024 * 1024 * 1024;
+const UPLOAD_DIR = STORAGE_DIRECTORIES.videos;
 
-type VideoRow = {
+const PUBLIC_PATH = "/videos-srv";
+
+// LÍMITE INDIVIDUAL DE 200 MB
+
+const MAX_FILE_SIZE = 200 * 1024 * 1024;
+
+// ======================================================
+// INTERFACES
+// ======================================================
+
+interface VideoRow extends RowDataPacket {
   id: number;
   title: string;
   file_name: string;
@@ -33,34 +55,71 @@ type VideoRow = {
   user_id: number;
   created_at: Date | string;
   username?: string | null;
-};
+}
 
-function errorResponse(message: string, status: number) {
+// ======================================================
+// FUNCIONES AUXILIARES
+// ======================================================
+
+function errorResponse(message: string, status = 400) {
   return NextResponse.json(
-    { success: false, error: message },
+    {
+      success: false,
+      error: message,
+      message,
+    },
     { status }
   );
 }
 
-function sanitizeFileName(name: string) {
-  return path
-    .basename(name)
-    .replace(/[^a-zA-Z0-9._-]/g, "_");
+async function validarAdministrador(request: NextRequest) {
+  const token = request.cookies.get(SESSION_COOKIE)?.value;
+
+  return verificarSesion(token);
 }
 
+function respuestaNoAutorizada() {
+  return errorResponse(
+    "Sesión inválida o expirada. Inicia sesión nuevamente.",
+    401
+  );
+}
+
+// ======================================================
+// VALIDAR RUTAS FÍSICAS
+// ======================================================
+
 function getStoredFilePath(fileName: string) {
-  // No permitir nombres de archivo que escapen del directorio.
   if (
+    typeof fileName !== "string" ||
     !fileName ||
-    path.basename(fileName) !== fileName ||
+    fileName === "." ||
+    fileName === ".." ||
     fileName.includes("/") ||
-    fileName.includes("\\")
+    fileName.includes("\\") ||
+    fileName.includes("\0") ||
+    path.basename(fileName) !== fileName
   ) {
     throw new Error("Nombre de archivo no válido.");
   }
 
   return path.join(UPLOAD_DIR, fileName);
 }
+
+function obtenerRutaVideo(video: VideoRow) {
+  if (
+    typeof video.file_name !== "string" ||
+    video.file_path !== `${PUBLIC_PATH}/${video.file_name}`
+  ) {
+    throw new Error("Ruta de video inválida.");
+  }
+
+  return getStoredFilePath(video.file_name);
+}
+
+// ======================================================
+// VALIDACIONES
+// ======================================================
 
 function isValidId(value: unknown): value is string {
   return (
@@ -79,7 +138,9 @@ function isValidTitle(value: unknown): value is string {
   );
 }
 
-function isFile(value: FormDataEntryValue | null): value is File {
+function isFile(
+  value: FormDataEntryValue | null
+): value is File {
   return (
     value !== null &&
     typeof value !== "string" &&
@@ -88,10 +149,12 @@ function isFile(value: FormDataEntryValue | null): value is File {
   );
 }
 
-function isValidVideo(file: File) {
-  const extension = path
-    .extname(file.name)
-    .toLowerCase();
+// ======================================================
+// VALIDAR FORMATO DE VIDEO
+// ======================================================
+
+async function validarVideo(file: File): Promise<boolean> {
+  const extension = path.extname(file.name).toLowerCase();
 
   const allowedExtensions = [
     ".mp4",
@@ -101,51 +164,163 @@ function isValidVideo(file: File) {
     ".avi",
   ];
 
-  return (
-    file.size > 0 &&
-    allowedExtensions.includes(extension) &&
-    file.type.startsWith("video/")
+  if (
+    file.size <= 0 ||
+    file.size > MAX_FILE_SIZE ||
+    !allowedExtensions.includes(extension) ||
+    !file.type.startsWith("video/")
+  ) {
+    return false;
+  }
+
+  // LEER ÚNICAMENTE LOS PRIMEROS BYTES
+
+  const header = Buffer.from(
+    await file.slice(0, 64).arrayBuffer()
   );
+
+  if (header.length < 12) {
+    return false;
+  }
+
+  // MP4, MOV Y M4V
+
+  if ([".mp4", ".mov", ".m4v"].includes(extension)) {
+    return header.toString("ascii", 4, 8) === "ftyp";
+  }
+
+  // WEBM
+
+  if (extension === ".webm") {
+    return (
+      header[0] === 0x1a &&
+      header[1] === 0x45 &&
+      header[2] === 0xdf &&
+      header[3] === 0xa3
+    );
+  }
+
+  // AVI
+
+  if (extension === ".avi") {
+    return (
+      header.toString("ascii", 0, 4) === "RIFF" &&
+      header.toString("ascii", 8, 12) === "AVI "
+    );
+  }
+
+  return false;
 }
 
 // ======================================================
-// GET: Obtener videos y espacio de almacenamiento usado.
+// GUARDAR VIDEO FÍSICO
 // ======================================================
-export async function GET() {
+
+async function guardarArchivo(file: File) {
+  const extension = path.extname(file.name).toLowerCase();
+
+  const fileName = `${randomUUID()}${extension}`;
+
+  const filePath = getStoredFilePath(fileName);
+
+  await mkdir(UPLOAD_DIR, { recursive: true });
+
+  const buffer = Buffer.from(await file.arrayBuffer());
+
+  // CREAR SIN SOBRESCRIBIR ARCHIVOS EXISTENTES
+
+  const handle = await open(filePath, "wx");
+
   try {
-    const [rows] = await pool.query(
-      `SELECT
-         v.id,
-         v.title,
-         v.file_name,
-         v.file_path,
-         v.file_size,
-         v.user_id,
-         v.created_at,
-         a.username
-       FROM videos v
-       LEFT JOIN admins a ON a.id = v.user_id
-       ORDER BY v.created_at DESC`
+    await handle.writeFile(buffer);
+
+    await handle.close();
+
+  } catch (error) {
+    await handle.close().catch(() => {});
+
+    await unlink(filePath).catch(() => {});
+
+    throw error;
+  }
+
+  return {
+    fileName,
+    filePath,
+    relativePath: `${PUBLIC_PATH}/${fileName}`,
+  };
+}
+
+// ======================================================
+// GET: CONSULTAR VIDEOS
+// ACCESO PÚBLICO
+// ======================================================
+
+export async function GET(request: NextRequest) {
+  try {
+    const sesion = await validarAdministrador(request);
+
+    const sql = sesion
+      ? `SELECT
+          v.id,
+          v.title,
+          v.file_name,
+          v.file_path,
+          v.file_size,
+          v.user_id,
+          v.created_at,
+          a.username
+        FROM videos v
+        LEFT JOIN admins a ON a.id = v.user_id
+        ORDER BY v.created_at DESC`
+      : `SELECT
+          v.id,
+          v.title,
+          v.file_name,
+          v.file_path,
+          v.file_size,
+          v.created_at
+        FROM videos v
+        ORDER BY v.created_at DESC`;
+
+    const [rows] = await pool.query<RowDataPacket[]>(sql);
+
+    // RESPUESTA PÚBLICA
+
+    if (!sesion) {
+      return NextResponse.json(
+        {
+          success: true,
+          videos: rows,
+        },
+        {
+          headers: {
+            "Cache-Control": "private, no-store",
+          },
+        }
+      );
+    }
+
+    // OBTENER ALMACENAMIENTO GENERAL COMPARTIDO
+
+    const estadisticas =
+      await obtenerEstadisticasAlmacenamiento();
+
+    // RESPUESTA ADMINISTRATIVA
+
+    return NextResponse.json(
+      {
+        success: true,
+        videos: rows,
+        ...estadisticas,
+      },
+      {
+        headers: {
+          "Cache-Control": "private, no-store",
+        },
+      }
     );
 
-    const [sumRows] = await pool.query(
-      `SELECT COALESCE(SUM(file_size), 0) AS total_size
-       FROM videos`
-    );
-
-    const videos = rows as VideoRow[];
-    const totals = sumRows as Array<{ total_size: number | string }>;
-
-    const totalBytes = Number(totals[0]?.total_size ?? 0);
-    const usedGB = (totalBytes / (1024 ** 3)).toFixed(3);
-
-    return NextResponse.json({
-      success: true,
-      videos,
-      usedStorageBytes: totalBytes,
-      usedStorageGB: usedGB,
-      maxStorageGB: 5,
-    });
   } catch (error) {
     console.error("Error al obtener videos:", error);
 
@@ -157,108 +332,133 @@ export async function GET() {
 }
 
 // ======================================================
-// POST: Subir un video nuevo.
+// POST: SUBIR VIDEO
+// REQUIERE AUTENTICACIÓN
 // ======================================================
-export async function POST(req: Request) {
+
+export async function POST(request: NextRequest) {
+  const sesion = await validarAdministrador(request);
+
+  if (!sesion) {
+    return respuestaNoAutorizada();
+  }
+
   let savedFilePath: string | null = null;
 
   try {
-    const formData = await req.formData();
+    const formData = await request.formData();
 
     const fileValue = formData.get("file");
     const titleValue = formData.get("title");
-    const userIdValue = formData.get("user_id");
+
+    // VALIDAR FORMULARIO
 
     if (
       !isFile(fileValue) ||
-      !isValidTitle(titleValue) ||
-      !isValidId(userIdValue)
+      !isValidTitle(titleValue)
     ) {
       return errorResponse(
-        "Faltan datos obligatorios o son inválidos. Verifica el título, el archivo y el administrador.",
-        400
+        "Introduce un título y selecciona un video válido."
       );
     }
 
     const file = fileValue;
     const title = titleValue.trim();
-    const userId = Number(userIdValue);
 
-    if (!isValidVideo(file)) {
+    // VALIDAR TAMAÑO INDIVIDUAL
+
+    if (file.size > MAX_FILE_SIZE) {
       return errorResponse(
-        "El archivo debe ser un video válido en formato MP4, WEBM, MOV, M4V o AVI.",
-        400
+        "El video no puede superar los 200 MB.",
+        413
       );
     }
 
-    // Comprobar que el administrador exista.
-    const [adminRows] = await pool.query(
-      "SELECT id FROM admins WHERE id = ? LIMIT 1",
-      [userId]
+    // VALIDAR FORMATO
+
+    if (!(await validarVideo(file))) {
+      return errorResponse(
+        "El archivo debe ser un video válido en formato MP4, WEBM, MOV, M4V o AVI."
+      );
+    }
+
+    // OBTENER ADMINISTRADOR DESDE LA SESIÓN
+
+    const [adminRows] = await pool.query<RowDataPacket[]>(
+      `SELECT id
+       FROM admins
+       WHERE username = ?
+       LIMIT 2`,
+      [sesion.username]
     );
 
-    if ((adminRows as Array<{ id: number }>).length === 0) {
+    if (adminRows.length !== 1) {
       return errorResponse(
-        "El administrador indicado no existe.",
-        400
+        "No se pudo identificar al administrador.",
+        403
       );
     }
 
-    // Comprobar almacenamiento actual.
-    const [sumRows] = await pool.query(
-      `SELECT COALESCE(SUM(file_size), 0) AS total_size
-       FROM videos`
-    );
+    const userId = Number(adminRows[0].id);
 
-    const totals = sumRows as Array<{ total_size: number | string }>;
-    const currentSize = Number(totals[0]?.total_size ?? 0);
+    // COMPROBAR ALMACENAMIENTO GENERAL COMPARTIDO
 
-    if (currentSize + file.size > MAX_STORAGE_BYTES) {
+    const almacenamiento =
+      await comprobarEspacioDisponible(file.size);
+
+    if (!almacenamiento.permitido) {
       return errorResponse(
-        `No hay suficiente espacio. Uso actual: ${(currentSize / (1024 ** 3)).toFixed(2)} GB de 5 GB.`,
-        400
+        `No hay suficiente almacenamiento. Uso general: ${almacenamiento.usedStorageGB} GB de ${almacenamiento.maxStorageGB} GB. Espacio disponible: ${almacenamiento.availableStorageGB} GB.`
       );
     }
 
-    await mkdir(UPLOAD_DIR, { recursive: true });
+    // GUARDAR ARCHIVO FÍSICO
 
-    const uniqueSuffix =
-      `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
+    const archivo = await guardarArchivo(file);
 
-    const fileName =
-      `${uniqueSuffix}-${sanitizeFileName(file.name)}`;
+    savedFilePath = archivo.filePath;
 
-    savedFilePath = getStoredFilePath(fileName);
+    // REGISTRAR VIDEO EN MYSQL
 
-    const buffer = Buffer.from(await file.arrayBuffer());
-
-    await writeFile(savedFilePath, buffer);
-
-    const relativePath = `/videos-srv/${fileName}`;
-
-    await pool.query(
-      `INSERT INTO videos
-         (title, file_name, file_path, file_size, user_id)
-       VALUES (?, ?, ?, ?, ?)`,
+    const [result] = await pool.execute<ResultSetHeader>(
+      `INSERT INTO videos (
+        title,
+        file_name,
+        file_path,
+        file_size,
+        user_id
+      ) VALUES (?, ?, ?, ?, ?)`,
       [
         title,
-        fileName,
-        relativePath,
+        archivo.fileName,
+        archivo.relativePath,
         file.size,
         userId,
       ]
     );
 
+    savedFilePath = null;
+
     return NextResponse.json(
       {
         success: true,
         message: "Publicación de video creada exitosamente.",
+        id: result.insertId,
       },
       { status: 201 }
     );
+
   } catch (error) {
+
+    // LIMPIAR ARCHIVO SI FALLA EL REGISTRO
+
     if (savedFilePath) {
-      await unlink(savedFilePath).catch(() => {});
+      await unlink(savedFilePath).catch((cleanupError) => {
+        console.error(
+          "No se pudo limpiar el archivo:",
+          cleanupError
+        );
+      });
     }
 
     console.error("Error al subir video:", error);
@@ -271,140 +471,191 @@ export async function POST(req: Request) {
 }
 
 // ======================================================
-// PUT: Actualizar el título o reemplazar un video.
+// PUT: EDITAR O REEMPLAZAR VIDEO
+// REQUIERE AUTENTICACIÓN
 // ======================================================
-export async function PUT(req: Request) {
+
+export async function PUT(request: NextRequest) {
+  const sesion = await validarAdministrador(request);
+
+  if (!sesion) {
+    return respuestaNoAutorizada();
+  }
+
   let newFilePath: string | null = null;
 
   try {
-    const formData = await req.formData();
+    const formData = await request.formData();
 
     const idValue = formData.get("id");
     const titleValue = formData.get("title");
     const fileValue = formData.get("file");
 
-    if (!isValidId(idValue) || !isValidTitle(titleValue)) {
+    // VALIDAR FORMULARIO
+
+    if (
+      !isValidId(idValue) ||
+      !isValidTitle(titleValue)
+    ) {
       return errorResponse(
-        "El ID y un título válido son obligatorios.",
-        400
+        "El ID y un título válido son obligatorios."
       );
     }
 
     if (
       fileValue !== null &&
-      typeof fileValue === "string"
+      !isFile(fileValue)
     ) {
       return errorResponse(
-        "El archivo enviado no es válido.",
-        400
+        "El archivo enviado no es válido."
       );
     }
 
     const id = Number(idValue);
     const title = titleValue.trim();
-    const file = isFile(fileValue) ? fileValue : null;
 
-    const [rows] = await pool.query(
+    const file = isFile(fileValue)
+      ? fileValue
+      : null;
+
+    // CONSULTAR VIDEO EXISTENTE
+
+    const [rows] = await pool.query<VideoRow[]>(
       "SELECT * FROM videos WHERE id = ? LIMIT 1",
       [id]
     );
 
-    const existingVideos = rows as VideoRow[];
-
-    if (existingVideos.length === 0) {
-      return errorResponse("Video no encontrado.", 404);
+    if (rows.length === 0) {
+      return errorResponse(
+        "Video no encontrado.",
+        404
+      );
     }
 
-    const currentVideo = existingVideos[0];
+    const currentVideo = rows[0];
 
     let newFileName = currentVideo.file_name;
     let updatedFilePath = currentVideo.file_path;
     let newFileSize = Number(currentVideo.file_size);
 
-    // Si se envió un archivo, comprobarlo y guardarlo primero.
+    let oldFilePath: string | null = null;
+
+    // REEMPLAZAR ARCHIVO SI SE ENVÍA UNO NUEVO
+
     if (file && file.size > 0) {
-      if (!isValidVideo(file)) {
+
+      // VALIDAR TAMAÑO INDIVIDUAL
+
+      if (file.size > MAX_FILE_SIZE) {
         return errorResponse(
-          "El archivo debe ser un video válido en formato MP4, WEBM, MOV, M4V o AVI.",
-          400
+          "El video no puede superar los 200 MB.",
+          413
         );
       }
 
-      const [sumRows] = await pool.query(
-        `SELECT COALESCE(SUM(file_size), 0) AS total_size
-         FROM videos
-         WHERE id <> ?`,
-        [id]
-      );
+      // VALIDAR FORMATO
 
-      const totals = sumRows as Array<{
-        total_size: number | string;
-      }>;
-
-      const currentSizeWithoutThis = Number(
-        totals[0]?.total_size ?? 0
-      );
-
-      if (
-        currentSizeWithoutThis + file.size >
-        MAX_STORAGE_BYTES
-      ) {
+      if (!(await validarVideo(file))) {
         return errorResponse(
-          "El nuevo archivo excede el límite de almacenamiento de 5 GB.",
-          400
+          "El archivo de video no es válido."
         );
       }
 
-      await mkdir(UPLOAD_DIR, { recursive: true });
+      // COMPROBAR ARCHIVO ANTERIOR
 
-      const uniqueSuffix =
-        `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
+      try {
+        oldFilePath = obtenerRutaVideo(currentVideo);
 
-      newFileName =
-        `${uniqueSuffix}-${sanitizeFileName(file.name)}`;
+        await access(oldFilePath);
 
-      newFilePath = getStoredFilePath(newFileName);
+      } catch (error) {
+        console.error(
+          "No se puede acceder al video anterior:",
+          error
+        );
 
-      const buffer = Buffer.from(await file.arrayBuffer());
+        return errorResponse(
+          "El video anterior no está disponible en este entorno. No se realizó el reemplazo.",
+          409
+        );
+      }
 
-      await writeFile(newFilePath, buffer);
+      // COMPROBAR ALMACENAMIENTO GENERAL COMPARTIDO
+      // CONSERVAR EL VIDEO ORIGINAL HASTA GUARDAR EL NUEVO
 
-      updatedFilePath = `/videos-srv/${newFileName}`;
+      const almacenamiento =
+        await comprobarEspacioDisponible(file.size);
+
+      if (!almacenamiento.permitido) {
+        return errorResponse(
+          `No hay suficiente espacio para reemplazar el video. Espacio disponible: ${almacenamiento.availableStorageGB} GB.`
+        );
+      }
+
+      // GUARDAR NUEVO VIDEO
+
+      const archivo = await guardarArchivo(file);
+
+      newFileName = archivo.fileName;
+      newFilePath = archivo.filePath;
+      updatedFilePath = archivo.relativePath;
       newFileSize = file.size;
     }
 
-    try {
-      await pool.query(
-        `UPDATE videos
-         SET title = ?, file_name = ?, file_path = ?, file_size = ?
-         WHERE id = ?`,
-        [
-          title,
-          newFileName,
-          updatedFilePath,
-          newFileSize,
-          id,
-        ]
-      );
-    } catch (error) {
+    // ACTUALIZAR MYSQL
+
+    const [result] = await pool.execute<ResultSetHeader>(
+      `UPDATE videos
+       SET
+         title = ?,
+         file_name = ?,
+         file_path = ?,
+         file_size = ?
+       WHERE id = ?
+         AND file_name = ?
+         AND title = ?`,
+      [
+        title,
+        newFileName,
+        updatedFilePath,
+        newFileSize,
+        id,
+        currentVideo.file_name,
+        currentVideo.title,
+      ]
+    );
+
+    if (result.affectedRows === 0) {
+
       if (newFilePath) {
-        await unlink(newFilePath).catch(() => {});
+        await unlink(newFilePath);
+
+        newFilePath = null;
       }
 
-      throw error;
+      return errorResponse(
+        "El video fue modificado o eliminado. Actualiza el listado e intenta nuevamente.",
+        409
+      );
     }
 
-    // Solo después de actualizar MySQL se elimina el archivo anterior.
-    if (newFilePath) {
-      try {
-        const oldPath = getStoredFilePath(
-          currentVideo.file_name
-        );
+    const archivoReemplazado = newFilePath !== null;
 
-        await unlink(oldPath);
+    newFilePath = null;
+
+    // ELIMINAR ARCHIVO ANTERIOR
+
+    let oldFileDeleted = true;
+
+    if (archivoReemplazado && oldFilePath) {
+      try {
+        await unlink(oldFilePath);
+
       } catch (error) {
+        oldFileDeleted = false;
+
         console.error(
-          "No se pudo eliminar el archivo anterior:",
+          "No se pudo eliminar el video anterior:",
           error
         );
       }
@@ -412,9 +663,27 @@ export async function PUT(req: Request) {
 
     return NextResponse.json({
       success: true,
-      message: "Publicación actualizada correctamente.",
+
+      message: oldFileDeleted
+        ? "Publicación actualizada correctamente."
+        : "Publicación actualizada, pero el archivo anterior requiere limpieza manual.",
+
+      oldFileDeleted,
     });
+
   } catch (error) {
+
+    // LIMPIAR NUEVO ARCHIVO SI FALLA LA ACTUALIZACIÓN
+
+    if (newFilePath) {
+      await unlink(newFilePath).catch((cleanupError) => {
+        console.error(
+          "No se pudo limpiar el nuevo archivo:",
+          cleanupError
+        );
+      });
+    }
+
     console.error("Error al actualizar video:", error);
 
     return errorResponse(
@@ -425,49 +694,92 @@ export async function PUT(req: Request) {
 }
 
 // ======================================================
-// DELETE: Eliminar un video y su registro.
+// DELETE: ELIMINAR VIDEO
+// REQUIERE AUTENTICACIÓN
 // ======================================================
-export async function DELETE(req: Request) {
+
+export async function DELETE(request: NextRequest) {
+  const sesion = await validarAdministrador(request);
+
+  if (!sesion) {
+    return respuestaNoAutorizada();
+  }
+
   try {
-    const { searchParams } = new URL(req.url);
+    const { searchParams } = new URL(request.url);
+
     const idValue = searchParams.get("id");
+
+    // VALIDAR ID
 
     if (!isValidId(idValue)) {
       return errorResponse(
-        "Se requiere un ID de video válido.",
-        400
+        "Se requiere un ID de video válido."
       );
     }
 
     const id = Number(idValue);
 
-    const [rows] = await pool.query(
+    // CONSULTAR VIDEO
+
+    const [rows] = await pool.query<VideoRow[]>(
       "SELECT * FROM videos WHERE id = ? LIMIT 1",
       [id]
     );
 
-    const videos = rows as VideoRow[];
-
-    if (videos.length === 0) {
+    if (rows.length === 0) {
       return errorResponse(
         "Publicación no encontrada.",
         404
       );
     }
 
-    const video = videos[0];
+    const video = rows[0];
 
-    // Eliminar primero el registro de MySQL.
-    await pool.query(
-      "DELETE FROM videos WHERE id = ?",
-      [id]
+    // VALIDAR RUTA FÍSICA
+
+    let filePath: string;
+
+    try {
+      filePath = obtenerRutaVideo(video);
+
+      await access(filePath);
+
+    } catch (error) {
+      console.error(
+        "No se puede acceder al archivo físico:",
+        error
+      );
+
+      return errorResponse(
+        "El video no está disponible físicamente en este entorno. No se eliminó la publicación.",
+        409
+      );
+    }
+
+    // ELIMINAR REGISTRO EN MYSQL
+
+    const [result] = await pool.execute<ResultSetHeader>(
+      `DELETE FROM videos
+       WHERE id = ?
+         AND file_name = ?`,
+      [id, video.file_name]
     );
+
+    if (result.affectedRows === 0) {
+      return errorResponse(
+        "El video fue modificado o eliminado previamente.",
+        409
+      );
+    }
+
+    // ELIMINAR ARCHIVO FÍSICO
 
     let fileDeleted = true;
 
     try {
-      const filePath = getStoredFilePath(video.file_name);
       await unlink(filePath);
+
     } catch (error) {
       fileDeleted = false;
 
@@ -479,11 +791,14 @@ export async function DELETE(req: Request) {
 
     return NextResponse.json({
       success: true,
+
       message: fileDeleted
         ? "Publicación y archivo eliminados correctamente."
         : "El registro se eliminó, pero el archivo físico requiere limpieza manual.",
+
       fileDeleted,
     });
+
   } catch (error) {
     console.error("Error al eliminar video:", error);
 

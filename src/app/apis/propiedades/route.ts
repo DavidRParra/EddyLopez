@@ -1,9 +1,12 @@
 import { NextResponse } from "next/server";
+import type { NextRequest } from "next/server";
 import dbInmuebles from "@/app/lib/db-inmuebles";
 import type { RowDataPacket, ResultSetHeader } from "mysql2";
-import { unlink } from "node:fs/promises";
+import { unlink, access } from "node:fs/promises";
 import path from "node:path";
 import { sanitizarDescripcion } from "@/app/lib/sanitizar-descripcion";
+import { verificarSesion, SESSION_COOKIE } from "@/app/lib/auth";
+import { obtenerRutaImagenInmueble } from "@/app/lib/storage-inmuebles";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -49,8 +52,14 @@ function idValido(id: unknown): id is number {
   );
 }
 
-function operacionBloqueada() {
-  return process.env.NODE_ENV !== "development";
+// ======================================================
+// VERIFICAR AUTENTICACIÓN ADMINISTRATIVA
+// ======================================================
+
+async function validarAdministrador(request: NextRequest) {
+  const token = request.cookies.get(SESSION_COOKIE)?.value;
+
+  return verificarSesion(token);
 }
 
 function textoValido(valor: unknown, maxLength: number) {
@@ -73,7 +82,10 @@ function enteroOpcionalValido(valor: unknown) {
   );
 }
 
-function decimalOpcionalValido(valor: unknown, maximo: number) {
+function decimalOpcionalValido(
+  valor: unknown,
+  maximo: number
+) {
   return (
     valor == null ||
     (
@@ -99,6 +111,7 @@ function obtenerCodigoError(error: unknown) {
 
 // ======================================================
 // GET: CONSULTAR PROPIEDADES DISPONIBLES
+// ACCESO PÚBLICO
 // ======================================================
 
 export async function GET() {
@@ -168,16 +181,18 @@ export async function GET() {
 // ======================================================
 
 async function guardarPropiedad(
-  request: Request,
+  request: NextRequest,
   editar: boolean
 ) {
 
-  // PERMITIR ESCRITURAS ÚNICAMENTE EN DESARROLLO
+  // VERIFICAR SESIÓN ADMINISTRATIVA
 
-  if (operacionBloqueada()) {
+  const sesion = await validarAdministrador(request);
+
+  if (!sesion) {
     return respuestaError(
-      "Operación no habilitada.",
-      403
+      "Sesión inválida o expirada. Inicia sesión nuevamente.",
+      401
     );
   }
 
@@ -214,17 +229,13 @@ async function guardarPropiedad(
       destacada,
     } = body;
 
-    // ==================================================
     // VALIDAR ID DE PROPIEDAD
-    // ==================================================
 
     if (editar && !idValido(id)) {
       return respuestaError("ID de propiedad inválido.");
     }
 
-    // ==================================================
     // VALIDAR CAMPOS OBLIGATORIOS
-    // ==================================================
 
     if (
       !textoValido(codigo, 50) ||
@@ -243,9 +254,7 @@ async function guardarPropiedad(
       return respuestaError("El formato del slug es inválido.");
     }
 
-    // ==================================================
     // VALIDAR IDENTIFICADORES DE CATÁLOGOS
-    // ==================================================
 
     if (!idValido(ubicacion_id)) {
       return respuestaError("Selecciona una ubicación válida.");
@@ -257,9 +266,7 @@ async function guardarPropiedad(
       );
     }
 
-    // ==================================================
     // VALIDAR PRECIO
-    // ==================================================
 
     if (
       typeof precio !== "number" ||
@@ -270,9 +277,7 @@ async function guardarPropiedad(
       return respuestaError("Introduce un precio válido.");
     }
 
-    // ==================================================
     // VALIDAR INFORMACIÓN COMERCIAL
-    // ==================================================
 
     const estadoFinal = estado ?? "disponible";
 
@@ -295,9 +300,7 @@ async function guardarPropiedad(
       );
     }
 
-    // ==================================================
     // VALIDAR CARACTERÍSTICAS
-    // ==================================================
 
     if (
       !enteroOpcionalValido(habitaciones) ||
@@ -311,9 +314,7 @@ async function guardarPropiedad(
       );
     }
 
-    // ==================================================
     // VALIDAR DESCRIPCIÓN
-    // ==================================================
 
     if (
       descripcion != null &&
@@ -327,13 +328,9 @@ async function guardarPropiedad(
       );
     }
 
-    // ==================================================
     // SANITIZAR DESCRIPCIÓN HTML
-    // ==================================================
 
     const descripcionSegura = sanitizarDescripcion(descripcion);
-
-    // VALIDAR TAMAÑO DESPUÉS DE SANITIZAR
 
     if (
       descripcionSegura !== null &&
@@ -344,9 +341,7 @@ async function guardarPropiedad(
       );
     }
 
-    // ==================================================
     // VALIDAR UNIDAD DE TAMAÑO
-    // ==================================================
 
     const unidadFinal = unidad_tamano ?? "m²";
 
@@ -354,18 +349,14 @@ async function guardarPropiedad(
       return respuestaError("Unidad de tamaño inválida.");
     }
 
-    // ==================================================
     // INICIAR CONEXIÓN Y TRANSACCIÓN
-    // ==================================================
 
     const connection = await dbInmuebles.getConnection();
 
     try {
       await connection.beginTransaction();
 
-      // ================================================
       // CONSULTAR Y BLOQUEAR UBICACIÓN
-      // ================================================
 
       const [ubicaciones] = await connection.execute<OpcionCatalogo[]>(
         `SELECT id, nombre, activo
@@ -385,9 +376,7 @@ async function guardarPropiedad(
 
       const ubicacion = ubicaciones[0];
 
-      // ================================================
       // CONSULTAR Y BLOQUEAR TIPO DE PROPIEDAD
-      // ================================================
 
       const [tipos] = await connection.execute<OpcionCatalogo[]>(
         `SELECT id, nombre, activo
@@ -407,9 +396,7 @@ async function guardarPropiedad(
 
       const tipoPropiedad = tipos[0];
 
-      // ================================================
       // CONSULTAR PROPIEDAD EXISTENTE SI ES EDICIÓN
-      // ================================================
 
       let propiedadActual: PropiedadExistente | null = null;
 
@@ -441,9 +428,7 @@ async function guardarPropiedad(
         propiedadActual = propiedades[0];
       }
 
-      // ================================================
       // VALIDAR UBICACIÓN ACTIVA
-      // ================================================
 
       const conservaUbicacion =
         propiedadActual !== null &&
@@ -467,9 +452,7 @@ async function guardarPropiedad(
         );
       }
 
-      // ================================================
       // VALIDAR TIPO DE PROPIEDAD ACTIVO
-      // ================================================
 
       const conservaTipo =
         propiedadActual !== null &&
@@ -493,25 +476,16 @@ async function guardarPropiedad(
         );
       }
 
-      // ================================================
       // PREPARAR DATOS
-      // ================================================
 
       const valores = [
         codigo.trim(),
         slug.trim(),
         nombre.trim(),
-
-        // NOMBRES OBTENIDOS DIRECTAMENTE DE MYSQL
-
         tipoPropiedad.nombre,
         ubicacion.nombre,
         direccion.trim(),
-
-        // DESCRIPCIÓN HTML SANITIZADA
-
         descripcionSegura,
-
         habitaciones ?? null,
         banos ?? null,
         parqueos ?? null,
@@ -523,21 +497,15 @@ async function guardarPropiedad(
         tipo,
         estadoFinal,
         destacada === true ? 1 : 0,
-
-        // RELACIONES DE CATÁLOGOS
-
         ubicacion.id,
         tipoPropiedad.id,
       ];
 
-      // ================================================
       // ACTUALIZAR PROPIEDAD
-      // ================================================
 
       if (editar) {
         await connection.execute<ResultSetHeader>(
           `UPDATE propiedades SET
-
             codigo = ?,
             slug = ?,
             nombre = ?,
@@ -558,7 +526,6 @@ async function guardarPropiedad(
             destacada = ?,
             ubicacion_id = ?,
             tipo_propiedad_id = ?
-
           WHERE id = ?`,
           [...valores, id]
         );
@@ -572,13 +539,10 @@ async function guardarPropiedad(
         });
       }
 
-      // ================================================
       // REGISTRAR NUEVA PROPIEDAD
-      // ================================================
 
       const [result] = await connection.execute<ResultSetHeader>(
         `INSERT INTO propiedades (
-
           codigo,
           slug,
           nombre,
@@ -599,7 +563,6 @@ async function guardarPropiedad(
           destacada,
           ubicacion_id,
           tipo_propiedad_id
-
         ) VALUES (
           ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?,
@@ -675,7 +638,7 @@ async function guardarPropiedad(
 // POST: REGISTRAR PROPIEDAD
 // ======================================================
 
-export async function POST(request: Request) {
+export async function POST(request: NextRequest) {
   return guardarPropiedad(request, false);
 }
 
@@ -683,7 +646,7 @@ export async function POST(request: Request) {
 // PUT: ACTUALIZAR PROPIEDAD
 // ======================================================
 
-export async function PUT(request: Request) {
+export async function PUT(request: NextRequest) {
   return guardarPropiedad(request, true);
 }
 
@@ -691,14 +654,16 @@ export async function PUT(request: Request) {
 // DELETE: ELIMINAR PROPIEDAD CON DOBLE VERIFICACIÓN
 // ======================================================
 
-export async function DELETE(request: Request) {
+export async function DELETE(request: NextRequest) {
 
-  // PERMITIR ÚNICAMENTE EN DESARROLLO
+  // VERIFICAR SESIÓN ADMINISTRATIVA
 
-  if (operacionBloqueada()) {
+  const sesion = await validarAdministrador(request);
+
+  if (!sesion) {
     return respuestaError(
-      "Operación no habilitada.",
-      403
+      "Sesión inválida o expirada. Inicia sesión nuevamente.",
+      401
     );
   }
 
@@ -728,14 +693,6 @@ export async function DELETE(request: Request) {
       "Debes confirmar la eliminación e introducir el código."
     );
   }
-
-  // DIRECTORIO LOCAL
-
-  const directorio = path.join(
-    process.cwd(),
-    "public",
-    "images-srv"
-  );
 
   const archivos: string[] = [];
 
@@ -789,17 +746,16 @@ export async function DELETE(request: Request) {
         );
 
       // VALIDAR RUTAS DE ARCHIVOS
-
-      const patron = new RegExp(
-        `^/images-srv/inmueble-${id}-[a-f0-9-]{36}\\.(jpg|jpeg|png|webp)$`,
-        "i"
-      );
+      // COMPATIBLE CON ALMACENAMIENTO ANTIGUO Y NUEVO
 
       for (const imagen of imagenes) {
-        if (
-          typeof imagen.url !== "string" ||
-          !patron.test(imagen.url)
-        ) {
+
+        const rutaImagen = obtenerRutaImagenInmueble(
+          imagen.url,
+          id
+        );
+
+        if (!rutaImagen) {
           await connection.rollback();
 
           return respuestaError(
@@ -808,12 +764,29 @@ export async function DELETE(request: Request) {
           );
         }
 
-        archivos.push(
-          path.join(
-            directorio,
-            path.basename(imagen.url)
-          )
-        );
+        archivos.push(rutaImagen);
+      }
+
+      // COMPROBAR DISPONIBILIDAD DE ARCHIVOS FÍSICOS
+
+      for (const archivo of archivos) {
+        try {
+          await access(archivo);
+
+        } catch (error) {
+          await connection.rollback();
+
+          console.error(
+            "No se puede acceder al archivo:",
+            path.basename(archivo),
+            error
+          );
+
+          return respuestaError(
+            "No se puede acceder a todas las fotografías desde este entorno. No se eliminó la propiedad.",
+            409
+          );
+        }
       }
 
       // ELIMINAR REGISTROS DE FOTOGRAFÍAS
